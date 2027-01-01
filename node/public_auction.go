@@ -112,7 +112,7 @@ func (n *Node) observeInstalledAuction(a *protocol.PublicAuction, verifyRoute fu
 	if n.halted {
 		return consensus.ErrSafetyHalt
 	}
-	r, err := n.authenticatedReplay(a.Open.Height, true)
+	r, err := n.authenticatedReplay(a.Open.Height, observeHistory)
 	if err != nil {
 		return err
 	}

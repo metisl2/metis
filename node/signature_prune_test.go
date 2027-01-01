@@ -13,6 +13,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
@@ -66,10 +68,11 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.PruneSignatureBatch(t.Context(), coverage, 2); err == nil {
 		t.Fatal("unfinalized prune succeeded")
 	}
+	n.coordinator.VerifyFinality = fixtureFinality
 	if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
+	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	wantReplay, err := n.cl.Get(storage.ReplayKey(head.H))
@@ -121,6 +124,15 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	}
 	if signer.RetiredThrough() != 1 {
 		t.Fatal("signer fence missing")
+	}
+	// The successful fence check cannot retain authorization across a policy change.
+	n.coordinator.VerifyFinality = fixtureObserver
+	if err := n.CheckSigningHistory(signer); !errors.Is(err, errObserverOnly) || n.Halted() {
+		t.Fatal("cached signing approval survived withdrawal", err)
+	}
+	n.coordinator.VerifyFinality = fixtureFinality
+	if err := n.CheckSigningHistory(signer); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := records.InstalledRecord(1); err != nil {
 		t.Fatal("signer commit changed CL history", err)
@@ -183,11 +195,213 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	n, err = OpenNodeContext(t.Context(), dir, img)
+	n, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), dir, img)
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkPruned()
+}
+
+func pruneFixture(t *testing.T, src string, n *Node) (da.RecoveryCoverage, error) {
+	var raws [][]byte
+	for h := uint64(1); h <= 2; h++ {
+		raw, err := os.ReadFile(filepath.Join(src, fmt.Sprintf("%d.ssz", h)))
+		if err != nil {
+			return da.RecoveryCoverage{}, err
+		}
+		raws = append(raws, raw)
+	}
+	m, _, err := da.BuildBatch(raws, n.image.Schedule)
+	if err != nil {
+		return da.RecoveryCoverage{}, err
+	}
+	// The Accepted record carries the commitment to the settled Batches, not a Batch's ID.
+	id, err := da.SettledManifests{m}.ID()
+	if err != nil {
+		return da.RecoveryCoverage{}, err
+	}
+	head, err := n.Records().InstalledHeadAt(2)
+	if err != nil {
+		return da.RecoveryCoverage{}, err
+	}
+	box, err := n.InstalledOutbox(head)
+	if err != nil {
+		return da.RecoveryCoverage{}, err
+	}
+	f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
+	n.coordinator.VerifyFinality = fixtureFinality
+	if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+		return da.RecoveryCoverage{}, err
+	}
+	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil, false); err != nil {
+		return da.RecoveryCoverage{}, err
+	}
+	return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
+}
+
+func TestSignaturePrunePreparation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	src := archivedSourceDirectory(t)
+	n := installed(t, t.TempDir(), testgenesis.ApprovedFrom(t, src))
+	defer func() { _ = n.Close() }()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(n.ReplayDirectory(ctx, src, 3, nil))
+	coverage, err := pruneFixture(t, src, n)
+	check(err)
+	head := n.Head()
+	prepare := func() func() error {
+		t.Helper()
+		commit, err := n.PrepareSignaturePrune(ctx, coverage)
+		check(err)
+		return func() error {
+			n.coordinator.Lock()
+			defer n.coordinator.Unlock()
+			return commit(1)
+		}
+	}
+	unchanged := func() {
+		t.Helper()
+		p, err := n.SignatureProgress()
+		check(err)
+		if p != (SignatureProgress{}) || n.Head() != head || n.Halted() {
+			t.Fatal("failed preparation changed the durable cursor or head")
+		}
+		for h := uint64(1); h <= 2; h++ {
+			_, err := n.Records().InstalledRecord(h)
+			check(err)
+		}
+	}
+	// A pin arriving even briefly invalidates the prepared generation.
+	commit := prepare()
+	owner := common.Hash{7}
+	check(n.PinSignatureRange(owner, 1, 2))
+	check(n.ReleaseSignaturePin(owner))
+	if err := commit(); !errors.Is(err, errHistoryChanged) {
+		t.Fatal("committed across an intervening custody change", err)
+	}
+	unchanged()
+
+	// A live observation can change without any local history write.
+	commit = prepare()
+	facts := *n.settlement.facts()
+	check(n.PublishSettlement(protocol.SettlementFacts{Network: facts.Network, Instance: facts.Instance, Genesis: facts.Genesis}))
+	if err := commit(); err == nil {
+		t.Fatal("committed without current finalized endpoints")
+	}
+	unchanged()
+	check(n.PublishSettlement(facts))
+
+	// Cache pressure must not cause a new full-range read under the writer.
+	// The approval callback sees a warm entry on a normal verifiedRange hit.
+	commit = prepare()
+	n.authentication.ready.Purge()
+	checked := false
+	n.coordinator.VerifyFinality = func(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, m da.BatchManifest) (bool, error) {
+		if n.authentication.ready.Len() != 0 {
+			t.Fatal("reopened the entire certificate during commit")
+		}
+		checked = true
+		return fixtureFinality(o, img, instance, f, m)
+	}
+	check(commit())
+	p, err := n.SignatureProgress()
+	check(err)
+	if !checked || p.Through != 2 || p.RemovedSidecars != 2 || n.Halted() || n.Head() != head {
+		t.Fatal("release did not recheck approval and commit the exact interval")
+	}
+}
+
+func TestRetirementRequiresBoundHistory(t *testing.T) {
+	t.Parallel()
+	src := archivedSourceDirectory(t)
+	img := testgenesis.ApprovedFrom(t, src)
+	for _, name := range []string{"corrupt replay", "wrong sidecar", "conflicting binding", "conflicting proof", "conflicting offline", "approval withdrawn", "prepared partial overlap"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			n := installed(t, t.TempDir(), img)
+			defer func() { _ = n.Close() }()
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(n.ReplayDirectory(ctx, src, 3, nil))
+			coverage, err := pruneFixture(t, src, n)
+			check(err)
+			head := n.Head()
+			manifests, _, _ := coverage.Settlement()
+			commitment, err := manifests.ID()
+			check(err)
+			prune := func() error { return n.PruneSignatureBatch(ctx, coverage, 1) }
+			bad := append(common.Hash{1}.Bytes(), common.Hash{2}.Bytes()...)
+			switch name {
+			case "corrupt replay":
+				// A local digest adjusted along with the wrong row does not
+				// substitute for reconstructing the full ordered commitments.
+				wrong, err := n.cl.Get(storage.ReplayKey(2))
+				check(err)
+				hash, err := protocol.ReplayRecordHash(1, wrong)
+				check(err)
+				check(n.cl.Put(storage.ReplayKey(1), wrong))
+				check(n.cl.Delete(storage.SignatureSidecarKey(1)))
+				check(n.cl.Put(storage.FinalizedReplayKey(1), append(common.Hash{1}.Bytes(), hash[:]...)))
+			case "wrong sidecar":
+				wrong, err := n.cl.Get(storage.SignatureSidecarKey(2))
+				check(err)
+				check(n.cl.Put(storage.SignatureSidecarKey(1), wrong))
+			case "conflicting binding":
+				check(n.cl.Put(storage.FinalizedReplayKey(1), bad))
+			case "conflicting proof":
+				check(n.cl.Put(storage.SignatureReplayKey(1), bad))
+			case "conflicting offline":
+				check(n.cl.Put(storage.AuthenticatedReplayKey(1), bad[common.HashLength:]))
+			case "approval withdrawn":
+				n.afterSync = func(stage string) {
+					if stage == "signature-prune-staged" {
+						n.coordinator.VerifyFinality = fixtureObserver
+					}
+				}
+			case "prepared partial overlap":
+				check(prune())
+				// H2 is a partial overlap with the same settled interval as H1.
+				release := func() error { return n.CheckSignatureRelease(ctx, 2, 2, common.Hash{3}) }
+				check(release())
+				key := storage.FinalizedReplayKey(1)
+				ref, err := n.cl.Get(key)
+				check(err)
+				ref[len(ref)-1] ^= 1
+				check(n.cl.Put(key, ref))
+				if err := release(); err == nil || n.Head() != head || n.Halted() {
+					t.Fatal("released Prepared with a damaged interval binding", err)
+				}
+				ref[len(ref)-1] ^= 1
+				check(n.cl.Put(key, ref))
+				check(release())
+				return
+			}
+			before, err := n.cl.Get(storage.SignatureSidecarKey(2))
+			check(err)
+			if err := prune(); err == nil || n.Halted() || n.Head() != head {
+				t.Fatal("reclamation must reject the range without changing the installed head", err)
+			}
+			progress, err := n.SignatureProgress()
+			check(err)
+			receipt, err := n.SignatureArchiveReceipt(commitment)
+			check(err)
+			after, err := n.cl.Get(storage.SignatureSidecarKey(2))
+			check(err)
+			if progress != (SignatureProgress{}) || receipt != nil || !bytes.Equal(before, after) {
+				t.Fatal("failed reclamation changed the watermark, coverage or signature")
+			}
+		})
+	}
 }
 
 // Interrupt the actual Pebble process, including the interval after Write
@@ -202,47 +416,12 @@ func TestSignaturePruneCrash(t *testing.T) {
 		src = archivedSourceDirectory(t)
 	}
 	img := testgenesis.ApprovedFrom(t, src)
-	setup := func(n *Node) (da.RecoveryCoverage, error) {
-		var raws [][]byte
-		for h := uint64(1); h <= 2; h++ {
-			raw, err := os.ReadFile(filepath.Join(src, fmt.Sprintf("%d.ssz", h)))
-			if err != nil {
-				return da.RecoveryCoverage{}, err
-			}
-			raws = append(raws, raw)
-		}
-		m, _, err := da.BuildBatch(raws, n.image.Schedule)
-		if err != nil {
-			return da.RecoveryCoverage{}, err
-		}
-		// The Accepted record carries the commitment to the settled Batches, not a Batch's ID.
-		id, err := da.SettledManifests{m}.ID()
-		if err != nil {
-			return da.RecoveryCoverage{}, err
-		}
-		head, err := n.Records().InstalledHeadAt(2)
-		if err != nil {
-			return da.RecoveryCoverage{}, err
-		}
-		box, err := n.InstalledOutbox(head)
-		if err != nil {
-			return da.RecoveryCoverage{}, err
-		}
-		f := protocol.FinalizedRange{Head: head.BlockAnchor(), ID: common.Hash{1}, BatchCommitment: id, RegisteredID: common.Hash{2}, Outbox: &box}
-		if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
-			return da.RecoveryCoverage{}, err
-		}
-		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
-			return da.RecoveryCoverage{}, err
-		}
-		return da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: src}, {FailureDomain: "b", Root: n.cl.Path()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
-	}
 	if dir != "" {
-		n, err := OpenNode(dir, img)
+		n, err := (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), dir, img)
 		if err != nil {
 			t.Fatal(err)
 		}
-		coverage, err := setup(n)
+		coverage, err := pruneFixture(t, src, n)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -272,7 +451,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 			if !errors.As(err, &crash) || crash.ExitCode() != exitAtBoundary {
 				t.Fatalf("child failed: %v %s", err, out)
 			}
-			n, err = OpenNode(dir, img)
+			n, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), dir, img)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -302,7 +481,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 				}
 			}
 			if p.Through == 0 {
-				coverage, err := setup(n)
+				coverage, err := pruneFixture(t, src, n)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -337,10 +516,11 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 		t.Fatal(err)
 	}
 	f := protocol.FinalizedRange{ID: common.Hash{6}, BatchCommitment: id, RegisteredID: common.Hash{4}, Head: head.BlockAnchor(), Outbox: &outbox}
+	n.coordinator.VerifyFinality = fixtureFinality
 	if err := n.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
+	if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	c, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}, f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{m}, nil })
@@ -399,13 +579,14 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 				return input, nil
 			}
 			if method == "finalized" {
+				dst.coordinator.VerifyFinality = fixtureFinality
 				if err := dst.PublishSettlement(protocol.SettlementFacts{Network: n.image.NetworkInstanceID(), Genesis: n.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			install := func() error {
 				if method == "finalized" {
-					return dst.InstallFinalizedRange(ctx, da.SettledManifests{m}, load)
+					return dst.InstallFinalizedRange(ctx, da.SettledManifests{m}, load, false)
 				}
 				return dst.InstallSignatureRange(ctx, testRangeVerifier{j}, &proof, load)
 			}

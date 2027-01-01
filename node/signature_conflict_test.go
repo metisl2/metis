@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -14,6 +15,19 @@ import (
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
 )
+
+type conflictVerifier struct {
+	testRangeVerifier
+	coordinator *Coordinator
+}
+
+func (v conflictVerifier) Verify(ctx context.Context, j protocol.SignaturePublicValues, a *protocol.ProofArtifact) error {
+	if !v.coordinator.TryLock() {
+		return errors.New("conflict verifier ran under the coordinator")
+	}
+	v.coordinator.Unlock()
+	return v.testRangeVerifier.Verify(ctx, j, a)
+}
 
 func TestOverlappingSignatureConflict(t *testing.T) {
 	t.Parallel()
@@ -59,7 +73,7 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 		a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: common.Hash{1}, VerifyingKeyID: common.Hash{2}, FormatID: common.Hash{3}, PublicValues: j.Bytes(), Proof: []byte{1}}
 		return r, j, a
 	}
-	for _, installedAs := range []string{"native", "proof"} {
+	for _, installedAs := range []string{"native", "proof", "observer"} {
 		t.Run(installedAs, func(t *testing.T) {
 			path := t.TempDir()
 			n := installed(t, path, img)
@@ -69,7 +83,37 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 				}
 			}()
 			r, j, prior := artifact(original)
-			if installedAs == "proof" {
+			if installedAs == "observer" {
+				raw, err := native.Records().InstalledRecord(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m, _, err := da.BuildBatch([][]byte{raw}, img.Schedule)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ms := da.SettledManifests{m}
+				id, err := ms.ID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				box, err := native.InstalledOutbox(native.Head())
+				if err != nil {
+					t.Fatal(err)
+				}
+				f := protocol.FinalizedRange{Head: native.Head().BlockAnchor(), ID: common.Hash{1}, RegisteredID: common.Hash{2}, BatchCommitment: id, Outbox: &box}
+				n.coordinator.VerifyFinality = fixtureObserver
+				if err := n.PublishSettlement(protocol.SettlementFacts{Network: img.NetworkInstanceID(), Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}); err != nil {
+					t.Fatal(err)
+				}
+				_, _, load := installedTestRange(t, native, 1, 1)
+				if err := n.InstallFinalizedRange(t.Context(), ms, load, false); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := n.signingReplay(1); err == nil {
+					t.Fatal("observer reconciled a signer")
+				}
+			} else if installedAs == "proof" {
 				err := n.InstallSignatureRange(t.Context(), testRangeVerifier{j}, &prior, func(h uint64) (EvidenceHeight, error) {
 					b, err := native.ExportBundle(h)
 					return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
@@ -88,12 +132,29 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 				if !valid {
 					a.Proof = []byte{2}
 				}
-				return n.CheckSignatureConflict(t.Context(), testRangeVerifier{j}, &a, []protocol.ReplayRecord{r})
+				verifier := conflictVerifier{testRangeVerifier{j}, n.coordinator}
+				commit, err := n.PrepareSignatureConflict(t.Context(), verifier, &a, []protocol.ReplayRecord{r})
+				if err != nil {
+					return err
+				}
+				n.coordinator.Lock()
+				defer n.coordinator.Unlock()
+				retry, err := commit()
+				if retry {
+					t.Fatal("unexpected generation change")
+				}
+				return err
 			}
 			if err := offer(r, true); err != nil || n.Halted() {
 				t.Fatal("identical history halted", err)
 			}
 			r.Header.Time++
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			replay, journal, candidate := artifact(r)
+			if _, err := n.PrepareSignatureConflict(ctx, testRangeVerifier{journal}, &candidate, []protocol.ReplayRecord{replay}); !errors.Is(err, context.Canceled) || n.Halted() {
+				t.Fatal("cancelled verification did not stop cleanly", err)
+			}
 			if err := offer(r, false); err == nil || n.Halted() {
 				t.Fatal("invalid proof halted")
 			}
@@ -108,18 +169,29 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 			if err := offer(unrelated, true); err != nil || n.Halted() {
 				t.Fatal("different validator halted node", err)
 			}
+			confirm, err := n.PrepareSignatureConflict(t.Context(), testRangeVerifier{journal}, &candidate, []protocol.ReplayRecord{replay})
+			if err != nil {
+				t.Fatal(err)
+			}
+			n.coordinator.Lock()
+			n.authentication.invalidate()
+			retry, err := confirm()
+			n.coordinator.Unlock()
+			if !retry || err != nil || n.Halted() {
+				t.Fatal("stale generation persisted a halt or skipped revalidation", retry, err)
+			}
 			if err := offer(r, true); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() {
 				t.Fatal("authenticated conflicting result did not halt", err)
 			}
 			if err := n.Close(); err != nil {
 				t.Fatal(err)
 			}
-			n, err = OpenNode(path, img)
+			n, err = (&Coordinator{VerifyFinality: fixtureObserver}).Open(t.Context(), path, img)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !n.Halted() {
-				t.Fatal("lost durable halt")
+			if !n.Halted() || n.Head() != native.Head() {
+				t.Fatal("lost durable halt or changed the installed head")
 			}
 			raw, err := storage.ReadConflictEvidence(n.cl)
 			if err != nil {
@@ -142,9 +214,42 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 				if err != nil || saved == nil || !bytes.Equal(saved.PublicValues, prior.PublicValues) || !bytes.Equal(saved.Proof, prior.Proof) {
 					t.Fatal("lost installed proof", err)
 				}
+			} else if installedAs == "observer" {
+				if n.Head() != native.Head() {
+					t.Fatal("lost installed observer head")
+				}
 			} else if _, err := n.Records().InstalledRecord(1); err != nil {
 				t.Fatal("lost installed signed record", err)
 			}
 		})
+	}
+}
+
+// A Validator signs the result independently of the Sequencer's Bid.
+// The latter's missing opening must not suppress a confirmed double vote.
+func TestRetainedValidatorHeader(t *testing.T) {
+	f := newRequestNodes(t, testgenesis.Approved(t))
+	f.normal()
+	n := f.n
+	head := n.Head()
+	n.base = &installedBase{Head: head}
+	f.removePublicKey(n.native.Members[0].Key)
+	if _, err := n.Records().InstalledRecord(1); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+		t.Fatal("expected unavailable bid opening", err)
+	}
+	prior, err := n.Records().SignedHeaderAt(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior.Header.BodyRoot[0] ^= 1
+	if err := n.CheckInstalledHeader(prior); err == nil || n.Halted() {
+		t.Fatal("unauthenticated conflict", err)
+	}
+	prior.Signature = auctionTestSignature(t, f.val, protocol.ResultSigning, &prior.Header)
+	if err := n.CheckInstalledHeader(prior); !errors.Is(err, consensus.ErrSafetyHalt) || !n.Halted() || n.Head() != head {
+		t.Fatal("missing bid suppressed Validator conflict", err)
+	}
+	if ok, err := storage.HasConflictEvidence(n.cl); !ok || err != nil {
+		t.Fatal("missing durable evidence", err)
 	}
 }

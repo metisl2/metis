@@ -28,9 +28,21 @@ For consecutive signed history, `HeadersByRange` returns the signed headers and 
 
 The receiver authenticates the announced header where applicable, matches the signed Record to it, and authenticates the L1 source against the installed parent. It re-executes the Record once against its installed CL and EL state, verifies the signatures and result commitments, and checks local auction observations, signer authorizations and pending commit ownership before advancing the Common Head. Installation stores the state Witness collected during local execution. Retained signed records remain available for synchronization after their state Witnesses are pruned. Callers requiring an archived state Witness request it through the explicit history and Witness page services.
 
-Proof-backed and Accepted-finalized range installation can require archived state Witnesses after the original signatures have been retired. A Full Gateway can relay a missing Witness for an installed height from its pinned Archives whose persisted verification covers that height. The bounded `history/archive-witness-relay` request contains an SSZ `uint8` selector and up to 256 request bytes. Selectors 1, 2, and 3 carry the ordinary replay-bundle manifest, Witness-page manifest, and replay-bundle or Witness-page chunk requests respectively. The response carries the matching service response, bounded at 64 KiB. The Gateway makes an ordinary history request to the Archive, and the caller verifies the objects and range evidence before installation. Independent Archive audits use the ordinary history requests and scope partial Witness transfers to the Archive PeerID.
+Proof-backed and Accepted-finalized range installation can require archived state Witnesses after the original signatures have been retired. A Full Gateway can relay a missing Witness for an installed height from its pinned Archives whose persisted verification covers that height. The bounded `history/archive-witness-relay` request contains an SSZ `uint8` selector and up to 256 request bytes. Selectors 1, 2, and 3 carry the ordinary replay-bundle manifest, Witness-page manifest, and replay-bundle or Witness-page chunk requests respectively. Bit 7 selects the second configured Archive. Values 129, 130 and 131 have the same payload layouts and select that slot for the entire transfer. Other selectors are invalid. A Gateway forwards only to the requested verified slot. A receiver tries each direct source and then each Gateway slot once. Tag partial files by PeerID and slot. Verify the whole Witness against the tentative parent before advancing. An authenticated contradiction stops retries. Older Gateways may reject the high bit and older receivers cannot request the second slot. Upgrade receivers and Gateways together for reliable fallback. The response carries the matching service response, bounded at 64 KiB. The Gateway makes an ordinary history request to the Archive, and the caller verifies the objects and range evidence before installation. Independent Archive audits use the ordinary history requests and scope partial Witness transfers to the Archive PeerID.
 
 Use the header's signed `ExecutionTime` to select the result-signing rules for both the next height and a potential conflict with installed history. When the activation is known but the local build lacks its rules, ignore the announcement without scoring it as an invalid signature. Do not store it as authenticated evidence, halt for a conflict or advance the head. A synchronization attempt reports the missing version and activation time. A bad signature under supported rules still fails authentication and peer validation.
+
+Keep tentative UPDATE observations with their branch. A CL-only height can authenticate a candidate without advancing the published parent. Once installed, retain the highest such observation for conflict checks across downloads and restarts until a published interval covers it. An earlier publication leaves its remaining suffix in scope. This reference does not select a proposal for signing. Apply the same checks to signed replay, overlapping numbered History, Archive audits and state rotation.
+
+A retained range or evidence advertisement is a discovery hint. Raw
+canonical record transport checks encoding, height, network, parent,
+BlockID, BodyRoot, RecordHash and chunk binding. Check proof kind, identity
+and interval and the ordered finalized Manifest commitment. The receiver
+independently authenticates inputs before use. A sender claiming installed
+signed history authenticates the requested signatures and historical roles.
+After rotation, apply [retained history authentication](../da-settlement/proven-replay.md#authentication-of-retained-history)
+to local comparisons as well. Preserve independent Source observations
+across failed Witness retrieval on every direct and relayed path.
 
 ### 8.2 Real-time PBTS
 
@@ -189,6 +201,36 @@ After each valid co-install H (including NO_REVEAL and INVALID_PAYLOAD) atomic r
 #### Scheduling history from remote progress
 
 Initialize each connection from [Status](transport.md#42-status-and-capability-negotiation). Track each connection’s announced Head separately from authenticated SignedHeader observations. For peer-level history scheduling use the highest H across Ready, non-stale connections, retaining the previous eligible path on ties. An update lost on one path must not mask progress received on another. Auction traffic remains pinned to the selected Circuit. A local installation, new connection, verified next header or changed remote target wakes the history loop. Never forward a remote declaration as local progress. Use H even when E stays fixed. Public discovery, inventories, key recovery and relay renewal continue independently. During a steady state there are no periodic Head requests or empty range probes.
+
+Check a verified L1 endpoint against published History, uncovered
+installed CL-only observations, staged and rolling History, and earlier
+observations from this download. A fully decoded base bundle supplies an
+independent Source even if the inline Witness is absent or a later page
+fails. Carry authenticated observations across direct and Gateway retries
+without advancing the replay parent or reusing a failed Witness. Apply
+the comparison to a Source supplied with a duplicate record or an
+INHERIT plan. A duplicate needs no new Source. INHERIT still rejects
+any supplied Source. Look up staged and rolling History under the
+installed publication even after a tentative UPDATE. Compare an
+authenticated endpoint with a covering interval. Use the reverse ancestry
+check only when the incoming interval is complete and spans the earlier
+observation. This check precedes matching the claimed L2 publication plan. Reauthenticate both sides of a
+contradiction under the installation coordinator. Stop the transfer before
+retrying another source, persist confirmed evidence on the live node and
+withdraw its signing routes. A bad cursor or an invalid Witness alone
+supplies no authority to halt.
+
+Before downloading a finalized suffix, use the local Accepted record
+and the first committed Manifest to check historical program approval
+for the node's role. The installation coordinator still authenticates
+the complete opening and rechecks approval. During Archive audit, check
+local finality before fetching a peer’s Manifest when a Signature Proof
+is also available. Require the local end record with its BatchCommitment
+and registration, plus the parent endpoint for a range starting above H1.
+Both endpoints need their Outbox. Missing local evidence, missing program approval or
+an unavailable Manifest permits the independent Signature Proof path.
+Stop on installation failure. Neither path can retry past a confirmed
+conflict.
 
 Reconcile the installed overlap before publishing missing records or fetching the suffix. An inconsistent BlockID can trigger an evidence lookup. A claimed Head cannot cause SafetyHalt. Verify signatures, parent continuity, the replay result and the complete advertised Head at the matching height. A proof that advances past the sample still checks the overlap. Preserve the original SignedHeader receipt time and PBTS rules.
 

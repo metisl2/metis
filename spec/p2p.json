@@ -1,4 +1,18 @@
 {
+  "historyTrust": {
+    "discovery": "Availability and evidence coverage locate candidates only.",
+    "transport": "Bind canonical objects, hashes, chunks, proof kind and interval or ordered Manifest commitment to the request. The receiver authenticates the complete evidence before use.",
+    "installed": "Authenticate signed replies and trusted local comparisons after rotation. Retain independent authenticated Source conflicts across Witness failures."
+  },
+  "archiveWitnessRelay": {
+    "method": "/metis/history/archive-witness-relay/1.0.0",
+    "requestSSZ": ["Kind:uint8", "Request:ByteList[256]"],
+    "primary": {"bundleManifest": 1, "witnessPage": 2, "chunk": 3},
+    "alternate": {"bundleManifest": 129, "witnessPage": 130, "chunk": 131},
+    "transfer": "Pin peer and configured slot for all parts. Retry a whole height with the next source only on ordinary failures.",
+    "conflict": "Compare authenticated endpoints before matching the L2 plan or retrying, including Source data supplied with duplicate records and INHERIT plans. Include installed CL-only observations until publication covers them. Use the installed parent for staged and rolling History. Carry authenticated Source observations from fully decoded base bundles across direct and relayed retries even if the inline Witness is missing or a page fails. Reauthenticate contradictory openings under the installation coordinator and persist confirmed evidence on the live node.",
+    "mixedVersions": "Legacy receivers cannot select slot 2. Legacy relays can reject bit 7."
+  },
   "method": "/metis/<method>/<version>",
   "negotiation": "exact",
   "publicPrefix": "/metis/<NetworkInstanceID>/<ConsensusGenesisID>/<ExecutionGenesisHash>/public",

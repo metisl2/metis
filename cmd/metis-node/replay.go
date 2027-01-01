@@ -13,20 +13,24 @@ import (
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 )
 
+const replayHistoryHelp = "directory with H.history.json for each UPDATE and original H.ssz files for heights without unsigned replay approval"
+
+const replaySignatureHelp = "The default build requires original signed records in --history. Missing required H.ssz files stop replay with SIGNATURE_AUTH_PENDING."
+
 func finalizedReplayCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "finalized", Args: cobra.NoArgs, Short: "Replay official DA through an Accepted-finalized endpoint"}
-	cmd.Long = "Recover an Accepted-finalized range into a closed node directory. Replay holds an exclusive workspace lock and publishes the complete verified range atomically. Provide at least one of --archive-config and --l1-references. Use either --resume or --snapshot-datadir when continuing from existing authenticated history."
+	cmd.Long = "Recover an Accepted-finalized range into a closed node directory. Replay holds an exclusive workspace lock and publishes the complete verified range atomically. Provide at least one of --archive-config and --l1-references. Use either --resume or --snapshot-datadir when continuing from existing authenticated history.\n\n" + replaySignatureHelp
 	f := cmd.Flags()
 	network := f.String("network", "", "approved Genesis network directory")
 	route := f.String("route", "", "approved L1Settlement route")
 	evidence := f.String("l1-evidence", "", "archived finalized L1 publication evidence")
-	history := f.String("history", "", "directory containing any required H.history.json witnesses")
+	history := f.String("history", "", replayHistoryHelp)
 	config := f.String("archive-config", "", "JSON object configuring the S3 DA archive")
 	references := f.String("l1-references", "", "optional L1 CL/EL references for Beacon Blob recovery")
 	dir := f.String("datadir", "", "independent offline destination directory")
@@ -54,7 +58,7 @@ func finalizedReplayCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		batches, err := l1sync.VerifyPublications(cmd.Context(), image, *route, *evidence, *through, id)
+		batches, err := publication.VerifyFinalized(cmd.Context(), image, *route, *evidence, *through, id, publication.ExactEndpoint)
 		if err != nil {
 			return err
 		}

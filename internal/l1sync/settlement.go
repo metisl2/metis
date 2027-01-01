@@ -16,17 +16,15 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
 
-type l1Point struct {
-	Number uint64
-	Hash   common.Hash
+func point(h *types.Header) publication.Point {
+	return publication.Point{Number: h.Number.Uint64(), Hash: h.Hash()}
 }
-
-func point(h *types.Header) l1Point { return l1Point{h.Number.Uint64(), h.Hash()} }
 
 const (
 	finalizedKeyPrefix  = "final:"
@@ -36,15 +34,20 @@ const (
 
 type finalizedRecord struct {
 	Range        protocol.FinalizedRange
-	Registration l1Point
+	Registration publication.Point
 	BeaconSlot   uint64
 }
 
-type finalityProof struct {
-	L1       l1source.Anchor
-	Registry checkpoint.RegistryOpening
-	Metadata checkpoint.Registration
-	Accepted checkpoint.AcceptedEvidence
+func (s *Sync) opening(f protocol.FinalizedRange) (*publication.NativeOpening, error) {
+	raw, err := s.db.Get(finalityProofKey(f.ID, f.RegisteredID))
+	if err != nil {
+		return nil, err
+	}
+	var index publication.Index
+	if err := json.Unmarshal(raw, &index); err != nil {
+		return nil, err
+	}
+	return &publication.NativeOpening{Route: s.route.Identity, Index: index}, nil
 }
 
 func finalityProofKey(id, checkpoint common.Hash) []byte {
@@ -110,14 +113,14 @@ func (s *Sync) processEvidence(anchor l1source.Anchor, file string) error {
 	if known, err := s.db.Has(finalityProofKey(id, registered)); err != nil || known {
 		return err
 	}
-	index, err := readNativeOpening(s.evidence, id, registered)
+	index, err := publication.ReadNativeOpening(s.evidence, id, registered)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	final, accepted, err := index.verify(s.authority, s.route)
+	final, accepted, err := index.VerifyTarget(s.authority, s.route)
 	if err != nil {
 		return fmt.Errorf("accepted record %s: %w", id, err)
 	}
@@ -126,16 +129,16 @@ func (s *Sync) processEvidence(anchor l1source.Anchor, file string) error {
 		return nil
 	}
 	record := finalizedRecord{
-		Range:        protocol.FinalizedRange{ID: id, BatchCommitment: accepted.BatchCommitment, RegisteredID: registered, HistoryVersion: index.Registration.HistoryVersion, Head: accepted.BlockAnchor, Outbox: &accepted.Outbox},
-		Registration: l1Point{final.Number, final.Execution}, BeaconSlot: index.Registration.Slot,
+		Range:        protocol.FinalizedRange{ID: id, ProofConfigHash: accepted.ProofConfigHash, BatchCommitment: accepted.BatchCommitment, RegisteredID: registered, HistoryVersion: index.Registration.HistoryVersion, Head: accepted.BlockAnchor, Outbox: &accepted.Outbox},
+		Registration: publication.Point{Number: final.Number, Hash: final.Execution}, BeaconSlot: index.Registration.Slot,
 	}
-	return s.retainFinalized(anchor, record, finalityProof{final, index.Registry, index.Registration, index.Target})
+	return s.retainFinalized(anchor, record, final, index)
 }
 
-func (s *Sync) retainFinalized(anchor l1source.Anchor, r finalizedRecord, proof finalityProof) error {
+func (s *Sync) retainFinalized(anchor l1source.Anchor, r finalizedRecord, final l1source.Anchor, index publication.Index) error {
 	h := r.Range.Head.H
 	old, known := s.finalized[h]
-	l1Conflict := proof.L1.Number == anchor.Number && proof.L1.Execution != anchor.Execution
+	l1Conflict := final.Number == anchor.Number && final.Execution != anchor.Execution
 	conflict := l1Conflict || known && old.Range.ID != r.Range.ID
 	promote := !conflict && (!known || old.BeaconSlot < r.BeaconSlot)
 	updates := s.db.NewBatch()
@@ -148,7 +151,7 @@ func (s *Sync) retainFinalized(anchor l1source.Anchor, r finalizedRecord, proof 
 			evidence, err = json.Marshal(struct {
 				Node, Registry l1source.Anchor
 				Record         finalizedRecord
-			}{anchor, proof.L1, r})
+			}{anchor, final, r})
 		} else {
 			evidence, err = json.Marshal([2]finalizedRecord{old, r})
 		}
@@ -160,7 +163,7 @@ func (s *Sync) retainFinalized(anchor l1source.Anchor, r finalizedRecord, proof 
 			return err
 		}
 	}
-	raw, err := json.Marshal(proof)
+	raw, err := json.Marshal(index)
 	if err != nil {
 		return err
 	}
@@ -239,7 +242,7 @@ func (s *Sync) pollAccepted(ctx context.Context, el *ethclient.Client, finalized
 			return err
 		}
 		if !reuse {
-			if err := s.setAccepted(l1Point{}, nil, common.Hash{}); err != nil {
+			if err := s.setAccepted(publication.Point{}, nil, common.Hash{}); err != nil {
 				return err
 			}
 		}
@@ -272,7 +275,7 @@ func (s *Sync) discardOrphanedAccepted(ctx context.Context, el *ethclient.Client
 	if zeroPoint(s.canonical) {
 		return nil
 	}
-	canonical, err := canonicalOn(ctx, s.canonical, el)
+	canonical, err := publication.CanonicalOn(ctx, s.canonical, el)
 	switch {
 	case errors.Is(err, ethereum.NotFound):
 		return nil // lag alone is not a conflicting canonical header
@@ -281,7 +284,7 @@ func (s *Sync) discardOrphanedAccepted(ctx context.Context, el *ethclient.Client
 	case canonical:
 		return nil
 	default:
-		return s.setAccepted(l1Point{}, nil, common.Hash{})
+		return s.setAccepted(publication.Point{}, nil, common.Hash{})
 	}
 }
 
@@ -303,7 +306,7 @@ func (s *Sync) canonicalHead(ctx context.Context, el *ethclient.Client, finalize
 	return h, nil
 }
 
-func (s *Sync) setAccepted(at l1Point, record *checkpoint.VerifiedAccepted, id common.Hash) error {
+func (s *Sync) setAccepted(at publication.Point, record *checkpoint.VerifiedAccepted, id common.Hash) error {
 	var h *protocol.BlockAnchor
 	var outbox *protocol.OutboxCheckpoint
 	if record != nil {

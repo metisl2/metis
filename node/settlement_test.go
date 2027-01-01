@@ -382,8 +382,12 @@ func TestSnapshotHistoricalAcceptedIDConflict(t *testing.T) {
 		t.Fatalf("conflicting finalized identity at base: %v", err)
 	}
 	evidence, err := storage.ReadConflictEvidence(n.cl)
-	if err != nil || !bytes.Equal(evidence, raw) {
-		t.Fatalf("expected original conflicting view as evidence: %v", err)
+	var pair struct {
+		Prior    endpointIdentity
+		Incoming json.RawMessage
+	}
+	if err != nil || json.Unmarshal(evidence, &pair) != nil || !bytes.Equal(pair.Incoming, raw) || pair.Prior.ID != base.Trust.AcceptedID {
+		t.Fatalf("expected original conflicting view and snapshot ID as evidence: %v", err)
 	}
 }
 

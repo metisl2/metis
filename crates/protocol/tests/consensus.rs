@@ -1035,6 +1035,25 @@ fn active_auction_history() {
 }
 
 #[test]
+fn archive_witness_relay_slots() {
+    #[derive(ssz_derive::Encode)]
+    struct Request {
+        kind: u8,
+        request: Vec<u8>,
+    }
+    let v: Value =
+        serde_json::from_str(include_str!("../../../spec/testvectors/public-wire.json")).unwrap();
+    let relay = &v["archiveWitnessRelay"];
+    for (kind, field) in [(1, "ssz"), (129, "alternateSSZ")] {
+        let r = Request {
+            kind,
+            request: relay["height"].as_u64().unwrap().as_ssz_bytes(),
+        };
+        assert_eq!(r.as_ssz_bytes(), bytes(&relay[field]));
+    }
+}
+
+#[test]
 fn active_auction_reference() {
     #[derive(ssz_derive::Encode)]
     struct Reference {

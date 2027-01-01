@@ -57,13 +57,21 @@ func (a *Archive) inputOwners(p Prepared) (map[string]bool, error) {
 	return owners, it.Error()
 }
 
-func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, selected bool) error {
+type selectionAction uint8
+
+const (
+	selectTask selectionAction = iota
+	renewTask
+	consumeCollection
+)
+
+func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, action selectionAction) error {
 	a.handoff.Lock()
 	defer a.handoff.Unlock()
 	if a.handoffErr != nil {
 		return a.handoffErr
 	}
-	if selected {
+	if action == renewTask {
 		key := append(objectKey(inputOwnerPrefix, p.ID), target.Key()...)
 		v, err := a.readInputKey(key)
 		if err == nil && len(v) == 0 {
@@ -77,6 +85,11 @@ func (a *Archive) selectPreparedTask(p Prepared, target SettlementTarget, select
 	defer tx.Close()
 	if err := a.retainInputs(tx, p, target, true); err != nil {
 		return err
+	}
+	if action == consumeCollection {
+		if err := clearCollection(tx); err != nil {
+			return err
+		}
 	}
 	if err := tx.Put(taskSlot(p.Manifest.StartHeight, target), p.ID[:]); err != nil {
 		return err
@@ -111,8 +124,8 @@ func (a *Archive) retainInputs(tx ethdb.Batch, p Prepared, target SettlementTarg
 
 // ReleasePreparedSignatures closes the caller's task on the supplied finalized
 // history. The caller authenticates the recovery coverage and the local GC
-// window and checks independent duties before relinquishing custody.
-func (a *Archive) ReleasePreparedSignatures(ctx context.Context, id common.Hash, target SettlementTarget, coverage RecoveryCoverage, installed func(uint64) (protocol.ReplayRecord, error)) error {
+// window. authorize must recheck current release permissions before commit.
+func (a *Archive) ReleasePreparedSignatures(ctx context.Context, id common.Hash, target SettlementTarget, coverage RecoveryCoverage, installed func(uint64) (protocol.ReplayRecord, error), authorize func() error) error {
 	a.writer.Lock()
 	defer a.writer.Unlock()
 	a.handoff.Lock()
@@ -173,9 +186,27 @@ func (a *Archive) ReleasePreparedSignatures(ctx context.Context, id common.Hash,
 		if err := a.releaseUnsharedInputs(ctx, tx, id, candidates); err != nil {
 			return err
 		}
+		if err := tx.Delete(p.candidateKey()); err != nil {
+			return err
+		}
 		if err := tx.Put(objectKey(releasedInputPrefix, id), accepted[:]); err != nil {
 			return err
 		}
+	}
+	return a.commitInputRelease(ctx, tx, authorize, !other && len(candidates) > 0)
+}
+
+// Replay matching and the search for shared signing objects can take time.
+// Recheck approval before committing any changes to Prepared custody.
+func (a *Archive) commitInputRelease(ctx context.Context, tx ethdb.Batch, authorize func() error, compact bool) error {
+	if authorize == nil {
+		return errors.New("missing Prepared release approval")
+	}
+	if err := authorize(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if a.handoffErr = tx.Write(); a.handoffErr != nil {
 		return a.handoffErr
@@ -184,7 +215,7 @@ func (a *Archive) ReleasePreparedSignatures(ctx context.Context, id common.Hash,
 	if a.handoffErr != nil {
 		return a.handoffErr
 	}
-	if !other && len(candidates) > 0 {
+	if compact {
 		return a.compactInputObjects()
 	}
 	return nil

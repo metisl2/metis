@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/core/rawdb"
+
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/storage"
@@ -61,5 +63,23 @@ func TestTransitionWitnessWithoutSignatures(t *testing.T) {
 	}
 	if _, err := view.TransitionWitness(t.Context(), &r); err == nil || !strings.Contains(err.Error(), "H3") {
 		t.Fatal("missing witness not localized", err)
+	}
+}
+
+func TestTransitionStreamMissingParentHeader(t *testing.T) {
+	t.Parallel()
+	n := replayedSource(t, 1)
+	v := n.History()
+	r, err := v.Records().InstalledReplay(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := r.BuildContext().Parent
+	rawdb.DeleteHeader(n.el, parent.ExecutionHash, parent.E)
+	if _, err := v.InstalledPublication(0); !errors.Is(err, storage.ErrInstalledHeaderUnavailable) {
+		t.Fatal("missing genesis execution header", err)
+	}
+	if _, err := v.TransitionStream().WriteTransition(t.Context(), nil, &r); !errors.Is(err, storage.ErrInstalledHeaderUnavailable) {
+		t.Fatal("stream lost missing header classification", err)
 	}
 }

@@ -111,6 +111,7 @@ func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.
 	}
 	backend := *n.installedBackend
 	backend.stateDB, backend.trie, backend.stateDir = db, td, dir
+	backend.authentication = newHistoryCache(func() uint64 { return backend.cl.Metrics().WAL.BytesIn })
 	backend.db = elstate.NewDatabase(td, n.code)
 	job.working = &installer{
 		installedBackend: &backend,
@@ -128,7 +129,7 @@ func (n *History) PrepareStateRotation(ctx context.Context, trust chainsnapshot.
 		return nil, err
 	}
 	job.working.useBase(base)
-	if err := job.replay(ctx, n.head); err != nil {
+	if err := job.replay(ctx, n); err != nil {
 		return nil, err
 	}
 	return job, nil
@@ -145,13 +146,20 @@ func (r *StateRotation) Close() error {
 	return errors.Join(err, os.RemoveAll(r.dir)) // #nosec G703 -- owned private state directory.
 }
 
-func (r *StateRotation) replay(ctx context.Context, target protocol.Head) error {
+func (r *StateRotation) replay(ctx context.Context, published *History) error {
 	n := r.working
+	target := published.Head()
+	// A retained certificate can end beyond the private execution cursor.
+	// Pin its endpoint checks to the published view for this catch-up pass.
+	work := n.working()
+	work.verifyInstalledFinality = published.verifyInstalledFinality
+	work.history = published
+	work.ctx = ctx
 	for n.head.H < target.H {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := n.replayStateRotationRecord(ctx); err != nil {
+		if err := n.replayStateRotationRecord(ctx, work); err != nil {
 			return err
 		}
 	}
@@ -167,9 +175,9 @@ func (r *StateRotation) replay(ctx context.Context, target protocol.Head) error 
 	return n.stateDB.SyncKeyValue()
 }
 
-func (n *installer) replayStateRotationRecord(ctx context.Context) error {
+func (n *installer) replayStateRotationRecord(ctx context.Context, work *workingState) error {
 	h := n.head.H + 1
-	next, _, err := n.working().verifyStoredTransition(ctx, h)
+	next, _, err := work.verifyStoredTransition(ctx, h)
 	if err != nil {
 		return fmt.Errorf("state rotation at %d: %w", h, err)
 	}
@@ -186,7 +194,7 @@ func (n *installer) replayStateRotationRecord(ctx context.Context) error {
 		return err
 	}
 	next.native.Tree.EndTrace()
-	n.working().advance(next)
+	work.advance(next)
 	return nil
 }
 
@@ -200,7 +208,7 @@ func (n *Node) PublishStateRotation(ctx context.Context, r *StateRotation) (func
 	if pending, err := storage.PendingRecord(n.cl); err != nil || pending != nil {
 		return nil, errors.Join(err, errors.New("common head installation must finish before state rotation"))
 	}
-	if err := r.replay(ctx, n.head); err != nil {
+	if err := r.replay(ctx, n.History()); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {

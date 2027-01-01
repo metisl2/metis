@@ -321,7 +321,8 @@ func (h *History) CheckEndpoint(child Anchor) (int, error) {
 	return order, err
 }
 
-// CompareInterval compares two verified intervals from the same published parent.
+// CompareInterval compares verified intervals whose endpoints both lie above
+// both starting parents. The interval ending later must cover the earlier tip.
 func (h *History) CompareInterval(other *History) (int, error) {
 	order, err := other.CheckEndpoint(h.endpoint())
 	if err != nil || order <= 0 {

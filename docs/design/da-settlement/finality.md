@@ -92,7 +92,7 @@ Genesis and the approved route fix governed L1 proxy addresses and runtime CodeH
 
 1. Authenticate a finalized Ethereum execution state from the approved trust anchor using FinalizedEvidence. Check the Registry proxy and runtime CodeHash under that root. Prove the canonical nonzero uint32 `checkpointVersions[checkpointID]` under its storage root. Require the same version in the [eight-word preimage](../contracts/settlement.md#61-l1historyregistry-p0) and recompute its ID. Match the Ethereum genesis and Registry instance. Use independently approved rules for that genesis and version, with the slot of each historical object selecting its SSZ layout. This checkpoint may be newer than the one used for settlement.
 2. Verify the historical SSZ path from that checkpoint to the execution state containing the Accepted endpoint. Use the fork’s payload or executed-parent semantics. Open the Settlement proxy and check its runtime CodeHash under this second state root. Prove slots 5 and 6 for the network and instance and all twelve words beginning at `keccak256(abi.encode(uint64(height), uint256(12)))`. Check the endpoint and Outbox. Preserve the record’s own ProofConfigHash and recompute AcceptedID. Reject a missing or substituted word. No current or initial configuration lookup, implementation slot or implementation account proof participates in either opening. Never splice witnesses across the two roots.
-3. Index by network, Settlement instance, H, AcceptedID and checkpoint. Preserve independently authenticated alternatives for the same ID. When two independently valid IDs conflict at one height, preserve both and halt affected operations. Malformed candidates and unavailable RPCs cannot establish a conflict.
+3. Index by network, Settlement instance, H, AcceptedID and checkpoint. Preserve independently authenticated alternatives for the same ID. Compare the exact range endpoints in incoming Finalized facts and recovery archives against authenticated local Finalized facts, reauthenticated recovery intervals, installed certificates including those attached to signed history, snapshots and retained rotation checkpoints. Check each common endpoint before reading the replay cursor or retrieving DA, even when the last endpoint agrees. For a mounted archive, compare the entire authenticated chain before selecting the requested prefix. This includes common endpoints beyond the target. A requested ID alone supplies no evidence. When two independently valid IDs conflict at one endpoint in the same deployment, preserve both and halt affected operations. Reject a different deployment without halting, including when the first observation after restart has no shared endpoint. An interior height, coverage index, replay cursor, malformed candidate or unavailable RPC cannot establish a conflict.
 
 T21 maintains a shared recoverable collection for all endpoints, including those with no messages. Journal requests and registrations before submission, recover by checking canonical inclusion, and retain registration preimages, finalized root evidence, SSZ history and Settlement openings. Rebuild derived indices by verification. A file, event, receipt or process exit code never establishes authority. Nodes, DA recovery and permanent publishers independently verify the same evidence. Snapshot import requires its own authenticated trust input.
 
@@ -131,6 +131,55 @@ Scan through the authenticated dual-reference finalized execution tip. The [bitm
 Merge verified intervals by increasing start H while the next start minus one is at most the current endpoint. Preserve disjoint suffixes and never truncate a Batch at Local. Retain confirmed progress on transient failures. See the [durable index](../../../storage/README.md#settlement-observations).
 
 Full and compact repeats can refer to a registration below the scan floor. Resolve the preimage by BatchID from BatchRegistered, including for wrapper calls. Recompute the metadata commitment and ID before matching coverage. Treat a valid g before registration as a lookup hint only. Once N is known require g < ceil(N/6). A nonzero bitmap containing complete groups can support Compact. Partial groups and bits beyond N leave the candidate pending without advancing the prefix. A successful search for that BatchID through a fixed target can retire an unresolved lookup. For both forward and repair scans, halve the query width on an explicit block range or result size limit. Preserve the start, lookup and fixed repair target. Advance only through a successful page. A failed single block still requires failover or backoff. Keep known partial Manifests. A new publication can trigger another lookup. Gaps and persistent lag behind Local trigger bounded forward sweeps over all registrations, alternating the preferred EL even on a fixed target. A full sweep retires missing registrations only through its fixed target. Hints observed above that target remain pending. A registration queues a fresh proof. An empty window grants no coverage.
+
+Recovery authenticates each AcceptedID with the historical ProofConfigHash
+in its own record. The deployment identity, approved History rules, scheduled
+protocol version and codec select an independently reviewed program. Disabling
+new submissions does not revoke historical verification. A later release has
+no authority over an earlier interval. Approval to replay without signature
+sidecars and approval to reconcile a signing journal are separate decisions.
+Authenticated observation suffices to compare conflicting statements.
+For every unsigned height, keep the independent Signature Proof reference
+and finalized certificate binding together whenever both are installed.
+Installation order and the current observer or signer approval do not
+change which bindings survive. Recheck approval when completing a pending
+installation. When releasing native signatures, bind any installed Signature
+Proof to the same replay input in the release batch.
+
+At restart, reopen all required L1 identities. Match each installed
+endpoint independently of permission to use unsigned records. Check every
+unsigned startup dependency, including complete intervals crossing the
+execution anchor. Only the unrelated local history of a rotated observer
+may wait until first trusted use under [§8.3.1](../protocol/node.md#831-materials-required-for-the-recovery-closure-must-be-included).
+Before use, reject missing authentication and inconsistent replay digests. Reopen the entire bound
+finalized certificate and check every Batch commitment even if independent
+evidence authorizes the replay. A change in approval leaves a verified
+Signature Proof usable for replay and journal reconciliation over its own
+coverage. An approved certificate can authorize replay if the independent
+proof artifact is unavailable. Reclaiming original CL signatures and releasing
+custody require signer approval even without a local signer. Immediately
+before relinquishing Prepared custody, recheck signer approval for each
+Accepted interval that intersects the Batch, including partial overlaps in
+a competing partition.
+The GC watermark only bounds the eligible heights. Journal retirement still requires
+its own archive and signing checks.
+Neither supplies the native History Witness required by a Codec 1 UPDATE.
+
+The publication verifier keeps the authenticated endpoint and ordered Batch
+inputs private. Changing any exposed Manifest, Blob hash or location invalidates
+the result. A Safe verification is provisional and cannot issue a durable proof.
+Finalized evidence retains the route, checkpoint openings, execution ancestry,
+receipts, transactions and range events. Stored pages are shared by content
+and reauthenticated as untrusted input when reopened. Local release decisions
+are never deserialized. The production release table starts empty.
+
+The local finalized index stores the native registration and Accepted
+openings alongside each record. Authenticate every opening and compare its
+deployment, History version, ProofConfigHash, BatchCommitment, full endpoint
+and Outbox before exposing the index after restart. A missing opening makes
+the index incomplete. It supplies no evidence of a conflicting finality.
+Indexing a verified L1 fact does not require permission to replay unsigned
+history with that program.
 
 Log omissions may understate progress. Only independent recovery verifies that the posted bytes decode to the declared history and are retrievable.
 

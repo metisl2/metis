@@ -14,7 +14,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/dastore"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -34,15 +34,27 @@ func readArchiveObject(path string, size int) ([]byte, error) {
 }
 
 // Verify authenticates the publication history and restores its full prefix from root.
-func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange) (_ da.SettledManifests, err error) {
+func Verify(ctx context.Context, image *genesis.Image, route, root string, target protocol.FinalizedRange, live *node.Node) (_ da.SettledManifests, err error) {
 	var empty da.SettledManifests
 	dirName := filepath.Join(root, "finality", target.ID.Hex())
 	if _, err := os.Stat(dirName); errors.Is(err, os.ErrNotExist) {
 		dirName = filepath.Join(root, "finality")
 	}
-	settlements, err := l1sync.VerifyPublicationPrefix(ctx, image, route, dirName, target.Head.H, target.ID)
+	history, err := publication.VerifyFinalizedHistory(ctx, image, route, dirName)
 	if err != nil {
 		return empty, err
+	}
+	// Compare every authenticated L1 record, independently of the
+	// availability of the mount's DA objects.
+	if _, err := live.CheckRecoveryEndpoints(history); err != nil {
+		return empty, err
+	}
+	settlements, err := publication.SelectFinalized(history, target.Head.H, target.ID, publication.FinalizedPrefix)
+	if err != nil {
+		return empty, err
+	}
+	if target.Head.H > live.History().Head().H {
+		return empty, errors.New("archive target is not installed")
 	}
 	dir, err := os.MkdirTemp("", "metis-archive-recovery-*")
 	if err != nil {
@@ -59,12 +71,14 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 	defer func() { err = errors.Join(err, workspace.Close()) }()
 	for _, s := range settlements {
 		if err := RestoreSettlement(ctx, image, root, workspace, s); err != nil {
-			return empty, err
+			return empty, live.ConfirmRecoveryFailure(err)
 		}
 	}
 	last := settlements[len(settlements)-1]
 	head := workspace.Head()
-	if last.AcceptedID != target.ID || head.BlockAnchor() != target.Head || last.Accepted.BatchCommitment != target.BatchCommitment || target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
+	if last.AcceptedID != target.ID || head.BlockAnchor() != target.Head ||
+		last.Accepted.ProofConfigHash != target.ProofConfigHash || last.Accepted.BatchCommitment != target.BatchCommitment ||
+		target.Outbox == nil || last.Accepted.Outbox != *target.Outbox {
 		return empty, errors.New("archive recovered a different Accepted endpoint")
 	}
 	missing, err := workspace.History().MissingReplayPublicKeys()
@@ -81,7 +95,7 @@ func Verify(ctx context.Context, image *genesis.Image, route, root string, targe
 
 // RestoreSettlement replays the Batches of one settlement, in order, against a
 // publication authenticated by the caller, and checks the endpoint they reach.
-func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, s l1sync.SettlementPublication) error {
+func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, workspace *node.Node, s publication.Settlement) error {
 	// A mounted archive is an independent source. Never fill a missing
 	// object from a different mount or an already installed overlap.
 	if len(s.Batches) > 0 && s.Batches[0].Manifest.StartHeight != workspace.Head().H+1 {
@@ -101,7 +115,7 @@ func RestoreSettlement(ctx context.Context, image *genesis.Image, root string, w
 			return &settled.Gap{Height: m.StartHeight, BatchID: b.BatchID, Cause: err}
 		}
 	}
-	read := func(b l1sync.BatchPublication, i int) (da.MatchedBlob, error) {
+	read := func(b publication.Batch, i int) (da.MatchedBlob, error) {
 		data, err := readArchiveObject(filepath.Join(root, dastore.BlobKey(b.Manifest.NetworkInstanceID, b.BatchID, i)), len(kzg4844.Blob{}))
 		if err != nil {
 			return da.MatchedBlob{}, err

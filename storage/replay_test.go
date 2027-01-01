@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -89,5 +90,82 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 				t.Fatal("substituted replay opened retained sidecar")
 			}
 		})
+	}
+}
+
+func TestWalkUnsignedHeights(t *testing.T) {
+	t.Parallel()
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	for _, h := range []uint64{1, 4, 5, 7, 10} {
+		if err := db.Put(SignatureSidecarKey(h), []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// H3 and H6 have no references at all. Multiple references at H8
+	// must not cause repeated checks. H10 is prepared beyond the head.
+	for _, key := range [][]byte{AuthenticatedReplayKey(2), SignatureReplayKey(8), FinalizedReplayKey(8)} {
+		if err := db.Put(key, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name           string
+		after, through uint64
+		want           []uint64
+	}{
+		{"genesis", 0, 9, []uint64{2, 3, 6, 8, 9}},
+		{"snapshot", 3, 8, []uint64{6, 8}},
+		{"signed", 3, 5, nil},
+		{"at snapshot", 3, 3, nil},
+		{"no remaining sidecar", 10, 12, []uint64{11, 12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []uint64
+			err := WalkUnsignedHeights(t.Context(), db, tc.after, tc.through, func(h uint64) error {
+				got = append(got, h)
+				return nil
+			})
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatal("unsigned heights", got, "want", tc.want, err)
+			}
+		})
+	}
+}
+
+// A frozen publication may cover only part of the most recent CL-only
+// interval. Never replace that observation with an older candidate.
+func TestReplayCandidateCoverage(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	index := func(height, slot uint64, published bool) {
+		t.Helper()
+		batch := db.NewBatch()
+		defer batch.Close()
+		if err := IndexReplayCandidate(db, batch, slot, height, published); err != nil {
+			t.Fatal(err)
+		}
+		if err := batch.Write(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Put(ArchiveSourceKey(2), []byte("history")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("history"), []byte("opening")); err != nil {
+		t.Fatal(err)
+	}
+	index(2, 48, false)
+	index(3, 44, false)
+	index(4, 44, true)
+	if got, err := ReplayCandidate(db, 44); err != nil || string(got) != "opening" {
+		t.Fatal("early publication lost the newer endpoint", err)
+	}
+	index(5, 48, true)
+	if exists, err := db.Has([]byte(replayCandidateKey)); err != nil || exists {
+		t.Fatal("published interval still has a candidate reference", err)
+	}
+	if got, err := ReadArchiveSource(db, 2); err != nil || string(got) != "opening" {
+		t.Fatal("publication removed the original replay opening", err)
 	}
 }

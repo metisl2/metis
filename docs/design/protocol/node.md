@@ -135,6 +135,8 @@ Report local signed H, jointly installed H, actual E, and Accepted, Safe and Fin
 | L1 Accepted: Exceeds local sync count | Obtain and verify the missing history; finality is not determined based on height |
 | Real: Accepted-finalized and certified local history conflict | SAFETY_HALT, maintain original history and responsibilities; do not automatically select a fork or coverage |
 
+A recovery worker forwards authenticated contradictions to the live installation coordinator. The coordinator rechecks the two Ethereum openings or the precise finalized endpoint against installed history, including intermediate endpoints and known snapshot AcceptedIDs. A matching later tip cannot resolve an earlier conflict. Persist the conflicting material before discarding temporary work, keep the installed Head and signer obligations, stop signing and revoke routes. Restart preserves the halt. A malformed record, missing Witness, stale cursor or different signature for the same authenticated header provides no conflicting authority.
+
 The specific L1 payment is still independently verified to ensure its authenticity (§7.4.2).
 
 #### 8.2.3 Pebble v2 Persistence Implementation Baseline
@@ -169,6 +171,43 @@ Locking down Go/geth/Pebble v2 version, DB format, initialization/platform/param
 
 Allowed for reconstruction via verifiable archive/historical reference; does not allow keeping only a hash, cache, or a generic receipt success flag. See §7.2 for the range of input for replay. All signed Bids correspond to the original candidates, which must be durable; being replaced by a subsequent bid increase does not automatically remove their potential selection/recovery references. Cleanup must be mutually exclusive with references, tasks, and the original responsibilities. Local signing/success audit records for failed recovery rounds are saved according to the operating responsibility, and there is no requirement for the entire round to enter the regular H-based specification Replay. The DA Archive saves the complete original Blob/Manifest before release; verification of independent redundant archives and recovery is performed before creating a single copy for pruning. Snapshots rely on the specific Accepted-finalized StateAnchor authentication CL/EL dual roots and cannot replace the native signing responsibilities.
 
+A disposable replay may evaluate a transition conditionally. Publishing its
+generation requires verified evidence for the entire prefix, each ordered
+Manifest and each Accepted endpoint including its Outbox. A single descriptor
+selects the L1 proof and the last complete AcceptedID installed under it.
+Only the generation switch publishes the descriptor, cursor and CL/EL data.
+Reopen the complete L1 publication proof and bind its deployment and
+Accepted identities before using its intervals. Check local records, ordered
+commitments and current authority before replaying any unsigned row.
+If permission is withdrawn, require independent coverage of each dependent
+height with the same record identity.
+Resuming skips only complete, reauthenticated intervals above the imported
+snapshot. Any supplied overlapping History is checked at its original parent.
+A signing journal also needs explicit permission for each unsigned interval.
+
+**Authentication after state rotation.** Let S be the imported snapshot
+height (Genesis by default), C the current verified state checkpoint and T
+the jointly installed Common Head. Only a non-signing node with C > S may
+defer authentication of retained records in (S,C] outside the transitive
+dependencies of startup. Authenticate Genesis, the original snapshot,
+C including CL/EL roots, source and Outbox, deployment and finality facts,
+durable halt evidence, WAL and pending range intents. Fully execute (C,T]
+and compare the result with the installed head. A proof used across C
+still requires its complete interval. Rotation preserves S and the distinct
+rule for a proof crossing an imported snapshot. Signing requires complete
+state retention and reconciliation of all duties.
+
+An endpoint can use an authenticated checkpoint, executed history or an
+independently opened Settlement anchor. Bind the height and network,
+recomputed BlockID, commit, EL hash, number and root and required Outbox.
+For other endpoints authenticate the underlying Replay first. A local
+commit, locator or coverage hint alone establishes no authority. Trusted
+reads, including offline tools, must apply the [history rules](../da-settlement/proven-replay.md#authentication-of-retained-history)
+before use. A missing row, failed read, damaged binding or insufficient
+approval blocks dependent operations. Independent history remains usable.
+Preserve and halt on confirmed contradictory authenticated observations,
+including observations made before a later Witness failure.
+
 #### 8.3.2 Snapshot Import and Service Coverage
 
 The SSZ Value/SMT Node/Witness reachable through CL Root is consistent with the root level. It includes Heap ordering, FIFO Head/Tail/unpaid/anti-duplication, native configuration, nominations, registration, discipline, historical payment records and cumulative totals; the same recent EL Anchor, real EVM Registry/Owner/rate/fund hub queue, Bridge/Outbox, L1Origin historical projection and parent L1Anchor, as well as signing responsibilities, are recovered simultaneously. Before GC/Compaction/Archive pruning, the required historical reachability is proven, but old benefits/unpaid/global counts/RootIdentity are not cleared, or the history is replaced with a new Owner/Executor. When there is a lack of historical bridge Proof, affected messages are rejected, and consumed/recoveries or mandatory block output obligations are not reported. Signer security does not rely on ordinary Snapshot rollbacks. FinalityTracker is rebuilt independently and is not a Snapshot state authentication field.
@@ -179,7 +218,7 @@ The development snapshot uses locally approved Genesis, Settlement routing, Hist
 
 ### 8.4 P2P is decoupled from native Canonical Bytes
 
-Full state rotation selects an installed Accepted-finalized checkpoint C within both retention windows and pins the current Common Head T. Two configured Archive peers independently serve a snapshot identified by AcceptedID and its registered Ethereum checkpoint ID, along with replay materials. Each Archive can export a fully authenticated checkpoint while another checkpoint waits for evidence. Verify C through T in isolated stores using only one peer’s data per store, including any resumed Witness or signature proof chunks. Each peer also proves the retired interval from the preceding authenticated base. Snapshot pages are limited to 64 KiB and the current transfer limit is 16 GiB. The client authenticates the imported snapshot and resulting Common Head. Recheck eligibility and the local target at publication. Any failed check prevents deletion. Later Witness eviction can recheck a gap below the rotated state boundary by replaying the required overlap from each Archive against an authenticated base.
+Full state rotation selects an installed Accepted-finalized checkpoint C within both retention windows and pins the current Common Head T. Verify retained finality certificates and their Outbox against that published view while the private state cursor executes the suffix. Pin a fresh published view when catching up under the coordinator. Two configured Archive peers independently serve a snapshot identified by AcceptedID and its registered Ethereum checkpoint ID, along with replay materials. Each Archive can export a fully authenticated checkpoint while another checkpoint waits for evidence. Verify C through T in isolated stores using only one peer’s data per store, including any resumed Witness or signature proof chunks. Each peer also proves the retired interval from the preceding authenticated base. Snapshot pages are limited to 64 KiB and the current transfer limit is 16 GiB. The client authenticates the imported snapshot and resulting Common Head. Recheck eligibility and the local target at publication. Any failed check prevents deletion. Later Witness eviction can recheck a gap below the rotated state boundary by replaying the required overlap from each Archive against an authenticated base.
 
 P2P is responsible for Open/L1PublicationPlan/evidence, Bid/Selection/Reveal/Block, Replay DA/Anchor historical certification materials, external settlement index data, transactions, and large object transmissions. **Selected technical baseline**: All nodes use a unified `go-libp2p` Host; geth independent devp2p/RLPx, discv4/discv5, and EL network synchronization are discontinued. The public network follows `NetworkInstanceID` by using an isolated Kademlia DHT (only Peer Routing, Value/Provider Record is prohibited) and GossipSub (StrictNoSign, content deduplication); network identity uses independent Ed25519 Node Key/PeerID. QUIC v1/TLS 1.3 is preferred. Configured TCP endpoints use Noise and Yamux for fallback.
 

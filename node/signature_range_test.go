@@ -32,7 +32,7 @@ func (v testRangeVerifier) Verify(_ context.Context, j protocol.SignaturePublicV
 	return nil
 }
 
-func installedTestRange(t *testing.T, n *Node, start, end uint64) (testRangeVerifier, protocol.ProofArtifact, func(uint64) (EvidenceHeight, error)) {
+func installedTestRange(t testing.TB, n *Node, start, end uint64) (testRangeVerifier, protocol.ProofArtifact, func(uint64) (EvidenceHeight, error)) {
 	t.Helper()
 	j, err := da.InstalledSignatureJournal(t.Context(), start, end, 1, n.image.Schedule, n.Records())
 	if err != nil {
@@ -49,6 +49,45 @@ func installedTestRange(t *testing.T, n *Node, start, end uint64) (testRangeVeri
 		return EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, err
 	}
 	return testRangeVerifier{j}, proof, load
+}
+
+// Reopen an unsigned generation authenticated by the fixture verifier.
+// Bare replay digests alone must still fail startup.
+func reopenTestRange(t *testing.T, src *Node, keys []protocol.KeyRecord) *Node {
+	t.Helper()
+	dir := t.TempDir()
+	dst := installed(t, dir, src.image)
+	defer func() {
+		if dst != nil {
+			_ = dst.Close()
+		}
+	}()
+	for _, ref := range keys {
+		key, err := src.PublicKey(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dst.RetainPublicKey(ref, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, proof, load := installedTestRange(t, src, 1, src.Head().H)
+	if err := dst.InstallSignatureRange(t.Context(), v, &proof, load); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dst = nil
+	cold, err := OpenNode(dir, src.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cold.Close() })
+	if cold.Head() != src.Head() || cold.Halted() {
+		t.Fatal("lost the installed range during restart")
+	}
+	return cold
 }
 
 func TestScheduledRevealRecovery(t *testing.T) {
@@ -276,10 +315,11 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		final := protocol.FinalizedRange{ID: common.Hash{7}, RegisteredID: common.Hash{8}, BatchCommitment: batch, Head: head.BlockAnchor(), Outbox: &box}
+		n.coordinator.VerifyFinality = fixtureFinality
 		if err := n.PublishSettlement(protocol.SettlementFacts{Network: j.NetworkInstanceID, Genesis: img.Commitments.GenesisBlockID, Instance: common.Hash{9}, Finalized: new(head.BlockAnchor()), FinalizedID: final.ID, FinalizedRecords: []protocol.FinalizedRange{final}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil); err != nil {
+		if err := n.InstallFinalizedRange(t.Context(), da.SettledManifests{m}, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		replaced, err := replacement.ID()
@@ -292,7 +332,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 		if err := errors.Join(n.cl.SyncKeyValue(), n.Close()); err != nil {
 			t.Fatal(err)
 		}
-		n, err = OpenNode(path, img)
+		n, err = (&Coordinator{VerifyFinality: fixtureFinality}).Open(t.Context(), path, img)
 		if err != nil || n.Head() != native.Head() {
 			t.Fatal("finalized replacement did not survive loss of standalone proof", err)
 		}

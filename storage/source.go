@@ -13,6 +13,53 @@ var ErrPublishedSourceMissing = errors.New("missing published source interval")
 
 const publishedSourcePrefix = "l1-published-slot/"
 
+// A CL-only UPDATE does not advance publication. Keep one reference to
+// the highest such observation until a published interval covers its slot.
+// This is evidence for conflict checks, never a proposal for local signing.
+const replayCandidateKey = "l1-replay-candidate"
+
+func replayCandidate(db ethdb.KeyValueReader) (slot, height uint64, err error) {
+	raw, err := readOptional(db, []byte(replayCandidateKey))
+	if err != nil || raw == nil {
+		return 0, 0, err
+	}
+	if len(raw) != 16 {
+		return 0, 0, errors.New("invalid replay source candidate")
+	}
+	return binary.BigEndian.Uint64(raw), binary.BigEndian.Uint64(raw[8:]), nil
+}
+
+// IndexReplayCandidate shares the publication batch with the replayed height.
+func IndexReplayCandidate(db ethdb.KeyValueReader, batch ethdb.Batch, slot, height uint64, published bool) error {
+	previous, _, err := replayCandidate(db)
+	if err != nil || previous > slot {
+		return err
+	}
+	if published {
+		if previous == 0 {
+			return nil
+		}
+		return batch.Delete([]byte(replayCandidateKey))
+	}
+	var ref [16]byte
+	binary.BigEndian.PutUint64(ref[:], slot)
+	binary.BigEndian.PutUint64(ref[8:], height)
+	return batch.Put([]byte(replayCandidateKey), ref[:])
+}
+
+// ReplayCandidate returns the existing archived opening above the installed publication.
+func ReplayCandidate(db ethdb.KeyValueReader, publishedSlot uint64) ([]byte, error) {
+	slot, height, err := replayCandidate(db)
+	if err != nil || slot <= publishedSlot {
+		return nil, err
+	}
+	ref, err := ReadRequired(db, ArchiveSourceKey(height))
+	if err != nil {
+		return nil, err
+	}
+	return ReadRequired(db, ref)
+}
+
 func SourceInputKey(root common.Hash) []byte {
 	return append([]byte("l1-input/"), root[:]...)
 }

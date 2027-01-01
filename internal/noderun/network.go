@@ -171,21 +171,19 @@ func (s *service) serveArchiveHistory() {
 		s.host.ServeRecoverySnapshots(s.readRecoverySnapshot)
 	}
 	s.history = s.host.ServeHistoryParts(func(height, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.node.ExportReplayPart(height, part)
+		// HistoryServer excludes both witness and signature GC while it
+		// fills a page, including legacy inline Witness segmentation.
+		return s.node.History().ExportReplayPart(height, part)
 	})
 	s.history.ServeSignedReplay(func(h uint64) (storage.SignedReplay, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.node.ExportSignedReplay(h)
+		return s.node.History().ExportSignedReplay(h)
 	})
 	s.host.ServeFinalizedManifests(s.finalizedManifest)
 	s.history.ServeSignatureEvidence(func(h uint64) (*protocol.ProofArtifact, error) { return s.node.History().SignatureEvidence(h) }, func(h uint64) (protocol.HistoryEvidenceRange, protocol.HistoryEvidenceRange, error) {
 		return s.node.History().EvidenceCoverage(h)
 	})
 	s.history.ServeReplayRecords(func() p2p.CanonicalReplaySource {
-		return s.node.History().Records()
+		return s.node.History().TransportRecords()
 	})
 }
 
@@ -336,7 +334,8 @@ func (s *service) reconcileGateway(ctx context.Context, g peer.AddrInfo, remote 
 			return s.historyPublication(ctx, height)
 		}
 	}
-	return s.host.ReconcileHistory(ctx, g.ID, remote, s, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
+	local := s.node.History().WithContext(ctx).Records()
+	return s.host.ReconcileHistory(ctx, g.ID, remote, local, func(ctx context.Context, height uint64, b storage.SignedReplay) error {
 		return s.withWriter(func(w chainWriter) error {
 			if height > s.node.Head().H {
 				return errSyncing
@@ -350,15 +349,11 @@ func (s *service) reconcileGateway(ctx context.Context, g peer.AddrInfo, remote 
 
 func (s *service) Head() protocol.Head { return s.commonHead() }
 func (s *service) InstalledHeadAt(height uint64) (protocol.Head, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.node.Records().InstalledHeadAt(height)
+	return s.node.History().Records().InstalledHeadAt(height)
 }
 
 func (s *service) BlockIDAt(height uint64) (common.Hash, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.node.Records().BlockIDAt(height)
+	return s.node.History().Records().BlockIDAt(height)
 }
 
 func (s *service) historyPublication(ctx context.Context, height uint64) (p2p.ReplayPublication, error) {

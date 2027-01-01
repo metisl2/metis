@@ -28,7 +28,7 @@ import (
 	"github.com/metisl2/metis/executor/publication"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	settlement "github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol/bridge"
 )
@@ -210,7 +210,7 @@ func collectFirstProofs(ctx context.Context, cut settlementview.View, el *ethcli
 	receiver, _ := image.RefundDispatchers()
 	dispatcher := receiver.Account
 	for from := start; from <= end; {
-		to := from + min(end-from, l1sync.LogWindow-1)
+		to := from + min(end-from, settlement.LogWindow-1)
 		logs, err := el.FilterLogs(ctx, ethereum.FilterQuery{Addresses: []common.Address{dispatcher}, Topics: [][]common.Hash{{firstTopic}}, FromBlock: new(big.Int).SetUint64(from), ToBlock: new(big.Int).SetUint64(to)})
 		if err != nil {
 			return err

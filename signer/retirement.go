@@ -73,9 +73,6 @@ func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uin
 	if err := s.bindNetwork(a.NetworkInstanceID); err != nil {
 		return err
 	}
-	if err := verify(a); err != nil {
-		return err
-	}
 	old := s.retirement
 	if old.Through != 0 {
 		if old.KeyID != a.KeyID || old.NetworkInstanceID != a.NetworkInstanceID {
@@ -85,7 +82,7 @@ func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uin
 			return err
 		}
 		if old.Through >= a.Through {
-			return nil
+			return verify(a)
 		}
 	}
 	if start != old.Through+1 && retire {
@@ -97,6 +94,11 @@ func (s *Signer) ReconcileBatch(start uint64, a SigningRetirement, load func(uin
 		defer rows.Close()
 	}
 	if err := s.reconcileDuties(start, a, load, rows); err != nil {
+		return err
+	}
+	// Loading the complete interval can outlive its signer approval. Check
+	// the fence against current authority after staging the duties.
+	if err := verify(a); err != nil {
 		return err
 	}
 	if !retire {

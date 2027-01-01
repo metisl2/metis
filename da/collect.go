@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -25,7 +24,18 @@ type CollectionPolicy struct {
 	Through  uint64
 	MaxWait  time.Duration
 	Compress bool
-	// ReadInstalled probes a reusable batch tail without waiting for future records.
+	// InstalledHead reads a verified tail without requiring native signatures.
+	// A zero head denotes a future height.
+	InstalledHead func(context.Context, uint64) (protocol.Head, error)
+	// WatchTail arms a wake-up only for a complete local candidate.
+	WatchTail func(uint64)
+	// ReadFirst applies admission limits to retries before the first durable
+	// record. Without it, the regular source supplies all new records.
+	ReadFirst func(context.Context, uint64) ([]byte, error)
+	// CheckCapacity gates a fresh read and each new admission after preflight.
+	// Reusing a frozen task and replaying durable inputs consume no new slot.
+	CheckCapacity func(ctx context.Context, first bool) error
+	// ReadInstalled probes tails and repairs optional batches without waiting.
 	// A nil record with no error means the height is unavailable.
 	ReadInstalled func(context.Context, uint64) ([]byte, error)
 }
@@ -67,7 +77,7 @@ type collection struct {
 	Deadline time.Time
 	End      uint64
 	Compress bool
-	// Set only when sealing locally without a fresh source probe.
+	// Preserve a prior selection until its installed tail can be checked.
 	keepSelection bool
 }
 
@@ -92,34 +102,61 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	if a.handoffErr != nil {
 		return Prepared{}, a.handoffErr
 	}
-	active, err := a.resumeCollection(ctx, parent, target, schedule, policy)
+	current, selected, err := a.selected(parent, taskSlot(parent.H+1, target))
 	if err != nil {
 		return Prepared{}, err
 	}
-	if !active.First.IsZero() {
+	active, err := a.resumeCollection(ctx, parent, target, schedule, policy, selected)
+	if err != nil {
+		return Prepared{}, err
+	}
+	search := frozenSearch{archive: a, schedule: schedule, policy: policy, required: load}
+	if selected {
+		search.selected = &current
+	}
+	choice, err := search.choose(ctx, &active)
+	if err != nil {
+		return Prepared{}, err
+	}
+	// A replacement is an independent obligation. Seal it before a
+	// potentially blocking repair, preserving the original selection.
+	reuseCurrent := selected && choice != nil && choice.ID == current.ID
+	if selected && !active.First.IsZero() && (reuseCurrent || active.expired()) {
+		if err := a.sealPending(ctx, active, schedule); err != nil {
+			return Prepared{}, err
+		}
+		active = collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
+		if !reuseCurrent {
+			choice, err = search.choose(ctx, &active)
+			if err != nil {
+				return Prepared{}, err
+			}
+		}
+	}
+	if active.keepSelection {
+		// An alternative covers this wait only when no durable prefix needs sealing.
+		if choice != nil && active.First.IsZero() {
+			return Prepared{}, ErrSelectedTailPending
+		}
+		if _, err := a.collectActive(ctx, active, schedule, policy, load); err != nil {
+			return Prepared{}, err
+		}
+		return Prepared{}, ErrSelectedTailPending
+	}
+	if choice == nil || active.expired() {
 		return a.collectActive(ctx, active, schedule, policy, load)
 	}
-	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, load); err != nil || ok {
-		if err != nil {
-			return p, err
-		}
-		return a.reuseSelected(p, target, policy.Through)
-	}
-	if policy.ReadInstalled != nil {
-		p, ok, err := a.reusable(ctx, parent, slotKey(parent.H+1), policy.Through, schedule, policy.ReadInstalled)
-		switch {
-		case a.handoffErr != nil:
-			// Repair wrote to the archive. Only writable reopen can resume work.
-			return Prepared{}, a.handoffErr
-		case errors.Is(err, errUnusableArtifact), errors.Is(err, ErrPreparedInputReleased):
-			// Another target's unusable batch cannot block a new collection.
-		case err != nil:
+	if selected && choice.ID == current.ID {
+		if err := a.ensureSelected(ctx, current, schedule, load); err != nil {
 			return Prepared{}, err
-		case ok:
-			return p, a.selectPreparedTask(p, target, false)
 		}
+		return a.reuseSelected(current, target, policy.Through)
 	}
-	return a.collectActive(ctx, active, schedule, policy, load)
+	action := selectTask
+	if !active.First.IsZero() {
+		action = consumeCollection
+	}
+	return *choice, a.selectPreparedTask(*choice, target, action)
 }
 
 // Returning an existing task for publication renews this target's custody.
@@ -127,21 +164,17 @@ func (a *Archive) reuseSelected(p Prepared, target SettlementTarget, through uin
 	if p.Manifest.EndHeight > through {
 		return Prepared{}, fmt.Errorf("frozen batch ends at %d, exceeds requested end height %d", p.Manifest.EndHeight, through)
 	}
-	return p, a.selectPreparedTask(p, target, true)
+	return p, a.selectPreparedTask(p, target, renewTask)
 }
 
-func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) (collection, error) {
+func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy, selected bool) (collection, error) {
 	active := collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
 	previous, err := a.pendingCollection()
 	if err != nil || previous.First.IsZero() {
 		return active, err
 	}
 	if previous.Parent == parent && previous.End <= policy.Through {
-		// Resume with the original deadline unless a frozen task at this
-		// boundary needs a source check before it can be replaced.
-		if _, selected, err := a.selected(parent, taskSlot(parent.H+1, target)); err != nil {
-			return collection{}, err
-		} else if !selected {
+		if previous.Target == target || !selected {
 			previous.Target = target
 			return previous, nil
 		}
@@ -165,6 +198,11 @@ func (a *Archive) sealPending(ctx context.Context, pending collection, schedule 
 }
 
 func (a *Archive) collectActive(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
+	if active.First.IsZero() && policy.CheckCapacity != nil {
+		if err := policy.CheckCapacity(ctx, true); err != nil {
+			return Prepared{}, err
+		}
+	}
 	batch := batchStream{previous: replayLink{parent: active.Parent}}
 	if err := batch.collect(ctx, a, &active, schedule, policy, load); err != nil {
 		return Prepared{}, err
@@ -201,38 +239,6 @@ func (batch *batchStream) finish(parent protocol.Head, end uint64) (BatchManifes
 		m.ReplayCommitment = appendReplayHash(m.ReplayCommitment, step.hash)
 	}
 	return m, nil
-}
-
-// Check even a selection reached after a gap against the source's current tail.
-func (a *Archive) reusable(ctx context.Context, parent protocol.Head, slot []byte, through uint64, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error)) (Prepared, bool, error) {
-	p, ok, err := a.selected(parent, slot)
-	if err != nil || !ok || p.Manifest.EndHeight > through {
-		return p, false, err
-	}
-	raw, err := load(ctx, p.Manifest.EndHeight)
-	if err != nil || raw == nil {
-		return p, false, err
-	}
-	r, err := protocol.DecodeRecord(raw)
-	if err != nil {
-		return p, false, err
-	}
-	root, err := protocol.HashTreeRoot(&r.Header)
-	if err != nil {
-		return p, false, err
-	}
-	if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))) != p.Manifest.LastBlockID {
-		return p, false, nil
-	}
-	err = a.verifyFrozen(p, schedule)
-	if errors.Is(err, errUnusableArtifact) {
-		err = a.repair(ctx, p, schedule, load)
-		if errors.Is(err, errUnusableArtifact) {
-			err = fmt.Errorf("cannot repair selected batch %s H%d-H%d: %w. Restore the original pinned inputs",
-				p.ID, p.Manifest.StartHeight, p.Manifest.EndHeight, err)
-		}
-	}
-	return p, true, err
 }
 
 func (a *Archive) pendingCollection() (collection, error) {
@@ -496,14 +502,42 @@ func (b *batchStream) atSoftTarget() bool {
 	return blobs >= targetBatchBlobs && (tail == 0 || tail >= BlobCapacity-maxTailWasteBytes)
 }
 
+// A read or its preflight can outlast the remaining budget. A clean stop
+// seals the existing prefix. Neither capacity nor time limits apply when
+// replaying records that already belong to it.
+func (active *collection) canAdmit(ctx context.Context, policy CollectionPolicy) (bool, error) {
+	if active.expired() {
+		return false, nil
+	}
+	if policy.CheckCapacity == nil {
+		return true, nil
+	}
+	first := active.First.IsZero()
+	check := ctx
+	if !first {
+		var cancel context.CancelFunc
+		check, cancel = context.WithDeadline(ctx, active.Deadline)
+		defer cancel()
+	}
+	err := policy.CheckCapacity(check, first)
+	if cause := context.Cause(ctx); cause != nil {
+		return false, cause
+	}
+	if active.expired() && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (batch *batchStream) collect(ctx context.Context, a *Archive, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
 	for h := active.Parent.H + 1; ; h++ {
 		recorded := h <= active.End
-		raw, err := active.read(ctx, a, h, load)
-		if raw == nil && err == nil {
-			break
+		read := load
+		if active.First.IsZero() && policy.ReadFirst != nil {
+			read = policy.ReadFirst
 		}
-		if err != nil {
+		raw, err := active.read(ctx, a, h, read)
+		if err != nil || raw == nil {
 			return err
 		}
 		encoded, err := batch.admit(h, raw, schedule, recorded)
@@ -511,18 +545,20 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			return err
 		}
 		if encoded == nil {
-			if recorded {
+			switch {
+			case recorded:
 				return errors.New("durable collection conflicts with current schedule or capacity")
-			}
-			if len(batch.steps) == 0 {
+			case len(batch.steps) == 0:
 				return errors.New("first replay record exceeds batch capacity")
+			default:
+				return nil
 			}
-			break
 		}
-		// Preflight may outlast the read deadline. Check before appending
-		// to the encoder, but always replay the entire durable prefix.
-		if !recorded && active.expired() {
-			break
+		if !recorded {
+			ready, err := active.canAdmit(ctx, policy)
+			if err != nil || !ready {
+				return err
+			}
 		}
 		full, err := batch.commit(encoded, active.Compress)
 		if err != nil {

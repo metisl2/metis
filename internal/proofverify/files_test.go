@@ -15,7 +15,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
@@ -127,7 +127,7 @@ func TestFinalizedMultiBatchDelivery(t *testing.T) {
 	}
 	t.Chdir("../..")
 	path := func(name string) string { return filepath.Join(work, name) }
-	pub, err := jsonfile.Read[l1sync.SettlementPublication](path("capacity.verified-publication.json"))
+	pub, err := jsonfile.Read[publication.Settlement](path("capacity.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

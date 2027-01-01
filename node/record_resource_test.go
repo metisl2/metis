@@ -1270,6 +1270,28 @@ func TestPenaltyTransitionExport(t *testing.T) {
 		rows = append(rows, row.Bytes())
 	}
 
+	// newOutboxHistory replaces the Genesis state for this isolated
+	// execution. H1 must fail the Builder's full parent comparison.
+	// H2 then supplies the new EL publication for the rejected H3.
+	stream := view.TransitionStream()
+	for i, want := range rows {
+		r, err := view.Records().InstalledReplay(uint64(i + 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		parent, err := stream.WriteTransition(t.Context(), &got, &r)
+		if i == 0 {
+			if r.BuildContext().Parent == view.Records().GenesisHead() || err == nil || got.Len() != 0 {
+				t.Fatal("exported the isolated parent as Genesis", err)
+			}
+			continue
+		}
+		if err != nil || parent.Head != r.BuildContext().Parent || !bytes.Equal(got.Bytes(), want) {
+			t.Fatal("stream changed the parent or candidate opening", i+1, err)
+		}
+	}
+
 	// H3 has no signed record and no block. Its replay input carries the
 	// candidate header with the requests that header commits to, which are
 	// not those of the block E2 the height inherits.

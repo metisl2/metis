@@ -20,14 +20,14 @@ import (
 
 type nativeAPI struct {
 	openState OpenState
-	read      func() historyView
+	read      func(context.Context) historyView
 	replay    chan struct{}
 
 	// replayConfig is what metis_getReplayConfig serves, if the node has it.
 	replayConfig *ReplayConfig
 }
 
-func newNativeAPI(read func() historyView, open OpenState) *nativeAPI {
+func newNativeAPI(read func(context.Context) historyView, open OpenState) *nativeAPI {
 	// All transports share one full replay. Ordinary ledger reads at the head
 	// and its predecessor need neither replay nor a place in this queue.
 	return &nativeAPI{read: read, openState: open, replay: make(chan struct{}, 1)}
@@ -88,8 +88,8 @@ type ExecutionTag struct {
 	Source string         `json:"source,omitempty"`
 }
 
-func (a *nativeAPI) GetSettlementHeads() (SettlementHeads, error) {
-	node := a.read()
+func (a *nativeAPI) GetSettlementHeads(ctx context.Context) (SettlementHeads, error) {
+	node := a.read(ctx)
 	v, err := node.SettlementView()
 	if err != nil {
 		return SettlementHeads{}, err
@@ -111,14 +111,14 @@ func (a *nativeAPI) GetSettlementHeads() (SettlementHeads, error) {
 
 // GetSignedRecord returns the exact installed SSZ bytes, including the signed
 // result, auction inputs, recovery decision and execution commitments.
-func (a *nativeAPI) GetSignedRecord(height hexutil.Uint64) (hexutil.Bytes, error) {
-	node := a.read()
+func (a *nativeAPI) GetSignedRecord(ctx context.Context, height hexutil.Uint64) (hexutil.Bytes, error) {
+	node := a.read(ctx)
 	return node.InstalledRecord(uint64(height))
 }
 
 // GetReplayRecord returns the canonical unsigned inputs of an installed height.
-func (a *nativeAPI) GetReplayRecord(height hexutil.Uint64) (hexutil.Bytes, error) {
-	record, err := a.read().InstalledReplay(uint64(height))
+func (a *nativeAPI) GetReplayRecord(ctx context.Context, height hexutil.Uint64) (hexutil.Bytes, error) {
+	record, err := a.read(ctx).InstalledReplay(uint64(height))
 	if err != nil {
 		return nil, err
 	}
@@ -216,8 +216,8 @@ func (a *nativeAPI) GetCustody(ctx context.Context, height *hexutil.Uint64) (*Cu
 	return &Custody{hexutil.Uint64(c.BidBalanceGwei), head, hexutil.Uint64(c.BondGwei), hexutil.Uint64(c.RewardPoolGwei), hexutil.Uint64(c.PendingPenaltyGwei), hexutil.Uint64(c.UnpaidPrincipalGwei)}, nil
 }
 
-func (a *nativeAPI) GetPublishedAnchor(height hexutil.Uint64, executionHash common.Hash) (*protocol.SourcePublication, error) {
-	node := a.read()
+func (a *nativeAPI) GetPublishedAnchor(ctx context.Context, height hexutil.Uint64, executionHash common.Hash) (*protocol.SourcePublication, error) {
+	node := a.read(ctx)
 	return node.PublishedAnchorAt(uint64(height), executionHash)
 }
 

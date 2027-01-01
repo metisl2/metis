@@ -119,13 +119,14 @@ func TestInstalledRangeSubscriptions(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "finalized":
+				n.coordinator.VerifyFinality = fixtureFinality
 				if err := n.PublishSettlement(view); err != nil {
 					t.Fatal(err)
 				}
-				if err := n.InstallFinalizedRange(ctx, settled, load); err != nil {
+				if err := n.InstallFinalizedRange(ctx, settled, load, false); err != nil {
 					t.Fatal(err)
 				}
-				if err := n.InstallFinalizedRange(ctx, settled, nil); err != nil {
+				if err := n.InstallFinalizedRange(ctx, settled, nil, false); err != nil {
 					t.Fatal(err)
 				}
 			}

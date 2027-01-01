@@ -28,6 +28,10 @@ type replaySource struct {
 	history l1source.History
 }
 
+func (n *Node) prepareReplaySource(raw []byte, target common.Hash) error {
+	return n.confirmRecoveryFailure(n.working().prepareReplaySource(raw, target, n.haltSource))
+}
+
 func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt func(*l1source.History) error) error {
 	if len(raw) == 0 {
 		return nil
@@ -59,6 +63,24 @@ func (n *workingState) prepareReplaySource(raw []byte, target common.Hash, halt 
 	return nil
 }
 
+// A delayed publication can overlap a height already installed by sync.
+// The signed record is idempotent, but any supplied Source is still an
+// independent observation against that height's original parent.
+func (n *Node) checkInstalledReplay(raw, source []byte, r *protocol.Record) error {
+	if err := n.checkInstalledRecord(raw, r); err != nil || len(source) == 0 {
+		return err
+	}
+	var h l1source.History
+	if err := json.Unmarshal(source, &h); err != nil {
+		return err
+	}
+	replay, err := r.ReplayInputs()
+	if err != nil {
+		return err
+	}
+	return n.checkReplayHistory(&h, &replay)
+}
+
 var ErrInvalidSignedReplay = errors.New("invalid signed replay record")
 
 // ReplaySigned installs a record by executing it once against the local parent.
@@ -77,7 +99,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		err := n.checkInstalledRecord(b.Record, r)
+		err := n.checkInstalledReplay(b.Record, b.Source, r)
 		if err == nil && retainReceipt != nil && r.Header.Height == n.head.H {
 			err = retainReceipt(signed)
 		}
@@ -86,7 +108,7 @@ func (n *Node) ReplaySigned(ctx context.Context, b storage.SignedReplay, matches
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
 	}
-	if err := n.working().prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
 		return signed, err
 	}
 	defer func() { n.replaySource = nil }()
@@ -113,7 +135,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 	}
 	signed := protocol.SignedHeader{Header: r.Header, Signature: r.Signature}
 	if r.Header.Height <= n.head.H {
-		return signed, n.importRecord(ctx, b.Record, r, nil)
+		return signed, n.checkInstalledReplay(b.Record, b.Source, r)
 	}
 	if r.Header.Height != n.head.H+1 {
 		return signed, errors.New("nonconsecutive history")
@@ -122,7 +144,7 @@ func (n *Node) ReplayBundle(ctx context.Context, b storage.ReplayBundle, signer 
 }
 
 func (n *Node) replayNext(ctx context.Context, b storage.ReplayBundle, r *protocol.Record, signer *rolesigner.Signer, observed *protocol.PublicAuction) error {
-	if err := n.working().prepareReplaySource(b.Source, r.BuildContext().PublicationPlan, n.haltSource); err != nil {
+	if err := n.prepareReplaySource(b.Source, r.BuildContext().PublicationPlan); err != nil {
 		return err
 	}
 	defer func() { n.replaySource = nil }()
@@ -193,7 +215,7 @@ func (n *Node) ReplayArchive(ctx context.Context, through uint64, signer *rolesi
 	return nil
 }
 
-func (n *Node) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
+func (n *History) ExportSignedReplay(h uint64) (storage.SignedReplay, error) {
 	record, err := n.Records().InstalledRecord(h)
 	if err != nil {
 		return storage.SignedReplay{}, err
@@ -213,7 +235,8 @@ func (n *History) ExportBundle(h uint64) (storage.ReplayBundle, error) {
 
 // ExportReplayPart reads only the base record/source or one bounded Witness segment.
 // part zero selects the base; segments are numbered from one on the wire.
-func (n *Node) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
+// The history server serializes lazy segmentation with Witness pruning.
+func (n *History) ExportReplayPart(h, part uint64) (storage.ReplayBundle, storage.WitnessIndex, error) {
 	var b storage.ReplayBundle
 	var index storage.WitnessIndex
 	if h == 0 || h > n.head.H {
@@ -294,14 +317,14 @@ func (n *History) TransitionWitness(ctx context.Context, record *protocol.Replay
 		return TransitionWitness{}, err
 	}
 	h := record.Header.Height
-	local, err := n.Records().InstalledReplay(h)
+	local, err := n.Records().WithContext(ctx).InstalledReplay(h)
 	if err != nil {
 		return TransitionWitness{}, fmt.Errorf("replay at H%d: %w", h, err)
 	}
 	if !local.EqualInputs(record) {
 		return TransitionWitness{}, fmt.Errorf("replay at H%d differs from installed history", h)
 	}
-	return n.openTransition(ctx, &local)
+	return n.openTransition(ctx, &local, nil)
 }
 
 // WriteTransition streams one conditional STF input. The decision in
@@ -312,6 +335,10 @@ func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *pr
 	if err != nil {
 		return err
 	}
+	return writeTransition(out, record, material)
+}
+
+func writeTransition(out io.Writer, record *protocol.ReplayRecord, material TransitionWitness) error {
 	raw, err := protocol.MarshalSSZ(record)
 	if err != nil {
 		return err
@@ -336,7 +363,7 @@ func (n *History) WriteTransition(ctx context.Context, out io.Writer, record *pr
 	}{raw, material.Witness, opening.Header, requests, bal, material.Source})
 }
 
-func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRecord) (out TransitionWitness, err error) {
+func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRecord, parent *protocol.SourcePublication) (out TransitionWitness, err error) {
 	h := record.Header.Height
 	defer func() {
 		if err != nil {
@@ -344,7 +371,10 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 			err = fmt.Errorf("transition at H%d: %w", h, err)
 		}
 	}()
-	out.Head, err = n.Records().HeadAt(record.Header)
+	// Callers have authenticated this exact input on the pinned
+	// view. Bind its header directly to the installed commit and EL
+	// header without opening the same evidence again for its BlockID.
+	out.Head, err = n.rawRecords().HeadAt(record.Header)
 	if err != nil {
 		return out, err
 	}
@@ -357,9 +387,11 @@ func (n *History) openTransition(ctx context.Context, record *protocol.ReplayRec
 		return out, fmt.Errorf("source: %w", err)
 	}
 	if len(out.Source) == 0 {
-		parent, err := n.readView().InstalledPublication(h - 1)
-		if err != nil {
-			return out, fmt.Errorf("parent publication: %w", err)
+		if parent == nil {
+			parent, err = n.WithContext(ctx).InstalledPublication(h - 1)
+			if err != nil {
+				return out, fmt.Errorf("parent publication: %w", err)
+			}
 		}
 		if consensus.PlansUpdate(record, parent) {
 			return out, errors.New("missing UPDATE history")
@@ -433,7 +465,7 @@ func (n *History) ExportArchive(ctx context.Context, h uint64) (Archive, error) 
 	if err != nil {
 		return Archive{}, err
 	}
-	m, err := n.openTransition(ctx, &replay)
+	m, err := n.openTransition(ctx, &replay, nil)
 	if err != nil {
 		return Archive{}, err
 	}

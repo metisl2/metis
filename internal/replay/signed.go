@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/storage"
@@ -56,35 +58,18 @@ func Signed(ctx context.Context, image *genesis.Image, dir, records, history str
 	if through < n.Head().H {
 		return protocol.Head{}, errors.New("selected height precedes installed head")
 	}
-	base := n.Records().GenesisHead().H
-	if head, ok := n.SnapshotHead(); ok {
-		base = head.H
+	openings := disk.FS()
+	if history != "" {
+		openings = os.DirFS(history)
 	}
-	for h := base; h < n.Head().H; {
-		h++
-		if err := ctx.Err(); err != nil {
-			return protocol.Head{}, err
-		}
-		raw, err := disk.ReadFile(fmt.Sprintf("%d.ssz", h))
-		if err != nil {
-			return protocol.Head{}, err
-		}
-		record, err := protocol.DecodeRecord(raw)
-		if err != nil {
-			return protocol.Head{}, err
-		}
-		if record.Header.Height != h {
-			return protocol.Head{}, fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
-		}
-		if err := n.Import(ctx, raw); err != nil {
-			return protocol.Head{}, fmt.Errorf("installed prefix at height %d: %w", h, err)
-		}
+	if err := checkSignedPrefix(ctx, n, disk, openings); err != nil {
+		return protocol.Head{}, err
 	}
 	if err := n.ReplayArchive(ctx, through, nil, func(h uint64) (storage.ReplayBundle, error) {
 		if err := ctx.Err(); err != nil {
 			return storage.ReplayBundle{}, err
 		}
-		return storage.ReadReplayBundleWithHistory(disk, h, history)
+		return storage.ReadReplayBundleWithHistory(disk, h, openings)
 	}, nil); err != nil {
 		return protocol.Head{}, err
 	}
@@ -93,4 +78,35 @@ func Signed(ctx context.Context, image *genesis.Image, dir, records, history str
 		return protocol.Head{}, errors.New("replay differs from selected final head")
 	}
 	return head, nil
+}
+
+func checkSignedPrefix(ctx context.Context, n *node.Node, disk *os.Root, history fs.FS) error {
+	base := n.Records().GenesisHead().H
+	if head, ok := n.SnapshotHead(); ok {
+		base = head.H
+	}
+	for h := base; h < n.Head().H; {
+		h++
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		raw, err := disk.ReadFile(fmt.Sprintf("%d.ssz", h))
+		if err != nil {
+			return err
+		}
+		record, err := protocol.DecodeRecord(raw)
+		if err != nil {
+			return err
+		}
+		if record.Header.Height != h {
+			return fmt.Errorf("archive returned height %d for %d", record.Header.Height, h)
+		}
+		if err := settled.CheckInstalledHistory(ctx, n, history, h); err != nil {
+			return fmt.Errorf("installed History at height %d: %w", h, err)
+		}
+		if err := n.Import(ctx, raw); err != nil {
+			return fmt.Errorf("installed prefix at height %d: %w", h, err)
+		}
+	}
+	return nil
 }

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -48,15 +49,86 @@ func (n *Node) PruneLocalWitnesses(from, to uint64, progress WitnessPruneProgres
 	return n.persistWitnessPrune(from, to, progress)
 }
 
-func (n *Node) PruneVerifiedWitnesses(from, to uint64, progress WitnessPruneProgress) error {
-	if from == 0 || to < from || to > n.head.H || n.halted || from < n.Records().FirstRecord() {
-		return fmt.Errorf("cannot prune requested history")
+// PrepareVerifiedWitnessPrune checks the installed side of the independent
+// Archive audits outside the coordinator. Invoke the commit under the
+// coordinator while the same state generation remains pinned.
+func (n *Node) PrepareVerifiedWitnessPrune(ctx context.Context, from, to uint64, progress WitnessPruneProgress) (func() error, error) {
+	v := n.History().WithContext(ctx)
+	records := v.Records()
+	if from == 0 || to < from || to > v.head.H || v.halted || from < records.FirstRecord() {
+		return nil, fmt.Errorf("cannot prune requested history")
 	}
-	if progress.Genesis != n.image.Commitments.GenesisBlockID ||
-		progress.Archives[0].Peer == "" || progress.Archives[0].Peer == progress.Archives[1].Peer ||
-		progress.Archives[0].Cursor.Head.H < to || progress.Archives[1].Cursor.Head.H < to {
-		return fmt.Errorf("both Archives must cover the witness range")
+	if progress.Genesis != v.image.Commitments.GenesisBlockID || progress.Archives[0].Peer == progress.Archives[1].Peer {
+		return nil, fmt.Errorf("two independent Archives required")
 	}
+	generation := v.authentication.generation()
+	for _, archive := range progress.Archives {
+		h := archive.Cursor.Head.H
+		if archive.Peer == "" || h < to || h > v.head.H {
+			return nil, fmt.Errorf("both Archives must cover the witness range")
+		}
+		local, err := records.InstalledHeadAt(h)
+		if err != nil {
+			return nil, err
+		}
+		if local != archive.Cursor.Head {
+			return nil, fmt.Errorf("archive cursor differs from installed history")
+		}
+	}
+	permissions, err := v.witnessPermissions(from, min(to, v.StateAnchor().H))
+	if err != nil {
+		return nil, err
+	}
+	return func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if n.halted || n.installedBackend != v.installedBackend || generation != n.authentication.generation() {
+			return errHistoryChanged
+		}
+		if err := permissions.check(v); err != nil {
+			return err
+		}
+		return n.pruneVerifiedWitnesses(from, to, progress)
+	}, nil
+}
+
+type witnessPermissions struct {
+	offlineThrough uint64
+	certificates   map[common.Hash]*finalizedRangeEvidence
+}
+
+// A trusted endpoint alone cannot authorize discarding a Witness. Remember
+// only the permissions that authenticated the retained rows being pruned.
+func (v *History) witnessPermissions(from, through uint64) (witnessPermissions, error) {
+	p := witnessPermissions{certificates: make(map[common.Hash]*finalizedRangeEvidence)}
+	for h := from; h <= through; h++ {
+		_, cursor, err := v.readAuthenticated(h, observeHistory)
+		if err != nil {
+			return p, err
+		}
+		perm := v.replayPermission(h, cursor)
+		if f := perm.certificate; f != nil {
+			p.certificates[f.Record.ID] = f
+		}
+		p.offlineThrough = max(p.offlineThrough, perm.offlineThrough)
+	}
+	return p, nil
+}
+
+func (p witnessPermissions) check(v *History) error {
+	for _, f := range p.certificates {
+		if err := v.checkCertificatePermission(f); err != nil {
+			return err
+		}
+	}
+	if p.offlineThrough != 0 {
+		return v.recovery.policy.Check(p.offlineThrough)
+	}
+	return nil
+}
+
+func (n *Node) pruneVerifiedWitnesses(from, to uint64, progress WitnessPruneProgress) error {
 	// Manual pruning can leave holes. When this deletion closes a hole,
 	// include later Witnesses that both Archives cover and are already absent.
 	limit := min(progress.Archives[0].Cursor.Head.H, progress.Archives[1].Cursor.Head.H)

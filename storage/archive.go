@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"time"
@@ -55,11 +55,11 @@ func (b ReplayBundle) TransportPart(part uint64) (ReplayBundle, WitnessIndex, er
 
 // ReadReplayBundle reads the three files used by the numbered offline archive.
 func ReadReplayBundle(root *os.Root, height uint64) (ReplayBundle, error) {
-	return ReadReplayBundleWithHistory(root, height, "")
+	return ReadReplayBundleWithHistory(root, height, root.FS())
 }
 
 // ReadReplayBundleWithHistory uses a separate Witness source when supplied.
-func ReadReplayBundleWithHistory(root *os.Root, height uint64, history string) (ReplayBundle, error) {
+func ReadReplayBundleWithHistory(root *os.Root, height uint64, history fs.FS) (ReplayBundle, error) {
 	var bundle ReplayBundle
 	name := strconv.FormatUint(height, 10)
 	var err error
@@ -69,18 +69,26 @@ func ReadReplayBundleWithHistory(root *os.Root, height uint64, history string) (
 	if bundle.Witness, err = root.ReadFile(name + ".witness.rlp"); err != nil {
 		return ReplayBundle{}, err
 	}
-	if history != "" {
-		bundle.Source, err = os.ReadFile(filepath.Join(history, name+".history.json")) // #nosec G304 -- the caller selects the archive.
-	} else {
-		bundle.Source, err = root.ReadFile(name + ".history.json")
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	bundle.Source, err = ReadReplayHistory(history, height)
+	if err != nil {
 		return ReplayBundle{}, err
 	}
-	if err == nil && len(bundle.Source) == 0 {
-		return ReplayBundle{}, errors.New("empty source history")
-	}
 	return bundle, nil
+}
+
+// ReadReplayHistory distinguishes an absent optional opening from an empty one.
+func ReadReplayHistory(history fs.FS, height uint64) ([]byte, error) {
+	if history == nil {
+		return nil, nil
+	}
+	raw, err := fs.ReadFile(history, strconv.FormatUint(height, 10)+".history.json")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err == nil && len(raw) == 0 {
+		return nil, errors.New("empty source history")
+	}
+	return raw, err
 }
 
 // GenesisCommitmentsKey binds the consensus database to its approved Genesis.
@@ -154,11 +162,55 @@ const conflictEvidenceKey = "conflicting-signed-result"
 func HasConflictEvidence(db ethdb.KeyValueReader) (bool, error) {
 	return db.Has([]byte(conflictEvidenceKey))
 }
-func ReadConflictEvidence(db ethdb.KeyValueReader) ([]byte, error) {
-	return db.Get([]byte(conflictEvidenceKey))
+
+// Keep individual writes bounded even when a conflict includes all L1
+// headers and receipts since deployment. Publish the halt marker last.
+const conflictPageBytes = 8 << 20
+
+func conflictPart(i uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(conflictEvidenceKey+"/"), i)
 }
+
+func ReadConflictEvidence(db ethdb.KeyValueReader) ([]byte, error) {
+	raw, err := db.Get([]byte(conflictEvidenceKey))
+	if err != nil || len(raw) != 0 {
+		return raw, err
+	}
+	for i := uint64(0); ; i++ {
+		part, err := db.Get(conflictPart(i))
+		if err != nil {
+			return nil, err
+		}
+		raw = append(raw, part...)
+		if len(part) < conflictPageBytes {
+			return raw, nil
+		}
+	}
+}
+
+// An empty marker selects consecutive pages ending in a short page,
+// including a zero-length terminator for an exact multiple.
+func writeConflict(raw []byte, put func([]byte, []byte) error) error {
+	if len(raw) > conflictPageBytes || len(raw) == 0 {
+		for i := uint64(0); ; i++ {
+			size := min(len(raw), conflictPageBytes)
+			if err := put(conflictPart(i), raw[:size]); err != nil {
+				return err
+			}
+			raw = raw[size:]
+			if size < conflictPageBytes {
+				break
+			}
+		}
+	}
+	return put([]byte(conflictEvidenceKey), raw)
+}
+
 func StoreConflictEvidence(db ethdb.KeyValueStore, raw []byte) error {
-	return putSynced(db, []byte(conflictEvidenceKey), raw)
+	if err := writeConflict(raw, db.Put); err != nil {
+		return err
+	}
+	return db.SyncKeyValue()
 }
 func StoreObservedHeader(db ethdb.KeyValueStore, raw []byte) error {
 	return putSynced(db, []byte(observedHeaderKey), raw)
@@ -216,6 +268,41 @@ func FinalizedReplayKey(h uint64) []byte {
 func SignatureReplayKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(signatureReplayPrefix), h)
 }
+
+// WalkUnsignedHeights visits every gap between native sidecars in
+// (after, through]. Walking references alone would miss a height whose
+// last reference was lost. Only keys are needed for the signed heights.
+func WalkUnsignedHeights(ctx context.Context, db ethdb.Iteratee, after, through uint64, visit func(uint64) error) error {
+	if through <= after {
+		return nil
+	}
+	rows := db.NewIterator([]byte(recordPrefix), binary.BigEndian.AppendUint64(nil, after+1))
+	defer rows.Release()
+	signed := rows.Next()
+	for h := after; h < through; {
+		h++
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if signed {
+			key := rows.Key()
+			if len(key) != len(recordPrefix)+8 {
+				return errors.New("invalid signed record key")
+			}
+			if binary.BigEndian.Uint64(key[len(recordPrefix):]) == h {
+				signed = rows.Next()
+				continue
+			}
+		} else if err := rows.Error(); err != nil {
+			return err
+		}
+		if err := visit(h); err != nil {
+			return err
+		}
+	}
+	return rows.Error()
+}
+
 func HasAuthenticatedReplay(db ethdb.Iteratee) (bool, error) {
 	for _, prefix := range []string{authenticatedReplayPrefix, signatureReplayPrefix, finalizedReplayPrefix} {
 		rows := db.NewIterator([]byte(prefix), nil)

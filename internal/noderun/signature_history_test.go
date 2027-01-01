@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,7 +18,9 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/proofverify"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/l1source"
@@ -213,6 +216,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	parentHead := local.node.Head()
 	parent := protocol.FinalizedRange{ID: common.Hash{2}, RegisteredID: common.Hash{4}, Head: parentHead.BlockAnchor(), Outbox: &protocol.OutboxCheckpoint{}}
 	view := protocol.SettlementFacts{Network: j.NetworkInstanceID, Genesis: local.image.Commitments.GenesisBlockID, Instance: id, Finalized: &f.Head, FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{parent, f}}
+	local.mu.VerifyFinality = fixtureFinality
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +225,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	})
 	wrong := m
 	wrong.ReplayCommitment[0] ^= 1
-	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil); err == nil || local.node.Head() != parentHead || local.node.Halted() {
+	if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{wrong}, nil, false); err == nil || local.node.Head() != parentHead || local.node.Halted() {
 		t.Fatalf("unmatched manifest changed history: %v", err)
 	}
 	// A well-formed local file can still be for a different commitment or
@@ -285,6 +289,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatal("proof-only recovery workspace", err)
 	}
 	// A later valid candidate in the same step supersedes the diagnostic.
+	mirror.mu.VerifyFinality = fixtureFinality
 	if err := mirror.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -311,6 +316,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	view.FinalizedRecords = []protocol.FinalizedRange{parent, f}
+	local.mu.VerifyFinality = fixtureFinality
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +324,7 @@ func TestMixedPublicHistory(t *testing.T) {
 		m da.BatchManifest
 		f protocol.FinalizedRange
 	}{{first, parent}, {m, f}} {
-		if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{batch.m}, nil); err != nil {
+		if err := local.node.InstallFinalizedRange(ctx, da.SettledManifests{batch.m}, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		coverage, err := da.VerifyRecoveryPair([]da.RecoveryArchive{{FailureDomain: "east", Root: t.TempDir()}, {FailureDomain: "west", Root: t.TempDir()}}, batch.f, func(da.RecoveryArchive) (da.SettledManifests, error) { return da.SettledManifests{batch.m}, nil })
@@ -361,6 +367,7 @@ func TestMixedPublicHistory(t *testing.T) {
 	if err := stale.pullStep(ctx, gateway.ID, stale.commonHead(), false, stale.syncSignatureRange); err != nil || stale.node.Head() != parentHead {
 		t.Fatalf("stale signer could not replay proof-backed history through the Full Gateway: %v", err)
 	}
+	stale.mu.VerifyFinality = fixtureFinality
 	if err := stale.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -400,6 +407,7 @@ func testSigningConflict(t *testing.T, client, remote *service, view protocol.Se
 				if err := local.bootstrap(ctx, unpackHistory(t, "consensus"), 2); err != nil {
 					t.Fatal(err)
 				}
+				local.mu.VerifyFinality = fixtureFinality
 				if err := local.node.PublishSettlement(view); err != nil {
 					t.Fatal(err)
 				}
@@ -566,29 +574,10 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	if err := local.host.Connect(ctx, peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	var manifests da.SettledManifests
-	for h := uint64(1); h <= 2; h++ {
-		raw, err := remote.node.Records().InstalledRecord(h)
-		if err != nil {
-			t.Fatal(err)
-		}
-		m, _, err := da.BuildBatch([][]byte{raw}, remote.image.Schedule)
-		if err != nil {
-			t.Fatal(err)
-		}
-		manifests = append(manifests, m)
-	}
-	commitment, err := manifests.ID()
-	if err != nil {
-		t.Fatal(err)
-	}
+	manifests, view := finalizedBatches(t, remote)
+	commitment := view.FinalizedRecords[0].BatchCommitment
 	head := remote.node.Head()
-	box, err := remote.node.InstalledOutbox(head)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: commitment, RegisteredID: common.Hash{2}, HistoryVersion: 1, Head: head.BlockAnchor(), Outbox: &box}
-	view := protocol.SettlementFacts{Network: local.image.NetworkInstanceID(), Genesis: local.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
+	local.mu.VerifyFinality = fixtureFinality
 	if err := local.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
@@ -624,5 +613,268 @@ func TestFinalizedSettlementPeer(t *testing.T) {
 	got, err := remote.host.FetchFinalizedManifest(ctx, local.host.ID(), commitment)
 	if err != nil || !got.Equal(manifests) {
 		t.Fatal("peer did not retain complete Manifest list", err)
+	}
+}
+
+func finalizedBatches(t *testing.T, remote *service) (da.SettledManifests, protocol.SettlementFacts) {
+	t.Helper()
+	var manifests da.SettledManifests
+	for h := uint64(1); h <= remote.node.Head().H; h++ {
+		raw, err := remote.node.Records().InstalledRecord(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, _, err := da.BuildBatch([][]byte{raw}, remote.image.Schedule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifests = append(manifests, m)
+	}
+	commitment, err := manifests.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := remote.node.Head()
+	box, err := remote.node.InstalledOutbox(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := protocol.FinalizedRange{ID: common.Hash{1}, BatchCommitment: commitment, RegisteredID: common.Hash{2}, HistoryVersion: 1, Head: head.BlockAnchor(), Outbox: &box}
+	view := protocol.SettlementFacts{Network: remote.image.NetworkInstanceID(), Genesis: remote.image.Commitments.GenesisBlockID, Instance: common.Hash{3}, Finalized: new(head.BlockAnchor()), FinalizedID: f.ID, FinalizedRecords: []protocol.FinalizedRange{f}}
+	return manifests, view
+}
+
+func TestFinalizedGatewayWitnessFailover(t *testing.T) {
+	ctx := t.Context()
+	nodes := archivedServices(t, "consensus", "consensus", "consensus")
+	gateway, archives := nodes[0], nodes[1:]
+	history := unpackHistory(t, "consensus")
+	for _, s := range nodes {
+		if err := s.bootstrap(ctx, history, 5); err != nil {
+			t.Fatal(err)
+		}
+	}
+	connect := func(t *testing.T, from, to *service) {
+		t.Helper()
+		if err := from.host.Connect(t.Context(), peer.AddrInfo{ID: to.host.ID(), Addrs: to.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, archive := range archives {
+		connect(t, gateway, archive)
+		gateway.archives = append(gateway.archives, archive.host.ID())
+	}
+	gateway.retention.Mode = HistoryFull
+	gateway.handlers(ctx, true)
+	manifests, view := finalizedBatches(t, gateway)
+	gateway.mu.VerifyFinality = fixtureFinality
+	if err := gateway.node.PublishSettlement(view); err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.node.InstallFinalizedRange(ctx, manifests, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gateway.pruneWitnesses(ctx, 1, 5); err != nil {
+		t.Fatal(err)
+	}
+	// Only one Archive serves a proof-only base. A chunk of the signed
+	// representation cannot satisfy the other Manifest, or vice versa.
+	for _, tc := range []struct {
+		name      string
+		proofOnly int
+		faults    [2]string
+		want      [2]int32
+	}{
+		{"healthy", 0, [2]string{}, [2]int32{1, 0}},
+		{"missing manifest", 0, [2]string{"manifest"}, [2]int32{1, 1}},
+		{"missing chunk", 0, [2]string{"chunk"}, [2]int32{1, 1}},
+		{"missing signed chunk", 1, [2]string{"chunk"}, [2]int32{1, 1}},
+		{"truncated witness", 0, [2]string{"truncated"}, [2]int32{1, 1}},
+		{"truncated signed witness", 1, [2]string{"truncated"}, [2]int32{1, 1}},
+		{"unavailable standby", 0, [2]string{"", "manifest"}, [2]int32{1, 0}},
+		{"both invalid", 0, [2]string{"truncated", "truncated"}, [2]int32{1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests [2]atomic.Int32
+			for i, archive := range archives {
+				server := archive.host.ServeHistory(func(h uint64) (storage.ReplayBundle, error) {
+					b, err := archive.node.ExportBundle(h)
+					if h == 5 && err == nil {
+						if i == tc.proofOnly {
+							b.Record = nil
+						}
+						if tc.faults[i] == "truncated" {
+							b.Witness = b.Witness[:len(b.Witness)-1]
+						}
+					}
+					return b, err
+				})
+				archive.host.Handle(p2p.History, func(id peer.ID, raw []byte) ([]byte, error) {
+					var h uint64
+					if err := p2p.Decode(raw, &h); err != nil {
+						return nil, err
+					}
+					if h == 5 {
+						requests[i].Add(1)
+						if tc.faults[i] == "manifest" {
+							return nil, p2p.ErrMissingWitness
+						}
+					}
+					return server.Manifest(id, raw)
+				})
+				if tc.faults[i] == "chunk" {
+					archive.host.Handle(p2p.Chunk, func(id peer.ID, raw []byte) ([]byte, error) {
+						var q p2p.ChunkRequest
+						if err := p2p.Decode(raw, &q); err != nil || q.Height == 5 {
+							return nil, p2p.ErrMissingWitness
+						}
+						return server.Chunk(id, raw)
+					})
+				}
+			}
+			client := serviceAtGenesis(t, testGenesis, "")
+			// Exercise the same validation without a relay, with deterministic
+			// order independent of discovery or response latency.
+			if tc.name == "truncated witness" || tc.name == "both invalid" {
+				var peers p2p.EvidenceSources
+				for _, a := range archives {
+					connect(t, client, a)
+					peers.Witnesses = append(peers.Witnesses, a.host.ID())
+				}
+				view := gateway.node.History()
+				parent, err := view.ArchiveCursorAt(t.Context(), 4)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record, err := view.Records().InstalledReplay(5)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next, err := client.fetchEvidenceWitness(t.Context(), peers, view, parent, &metisnode.EvidenceHeight{Record: record})
+				if requests[0].Swap(0) != 1 || requests[1].Swap(0) != 1 || (tc.name == "both invalid" && (err == nil || next.Head != parent.Head)) || (tc.name != "both invalid" && (err != nil || next.Head != gateway.commonHead())) {
+					t.Fatal("direct failover", err, next.Head)
+				}
+				client = serviceAtGenesis(t, testGenesis, "")
+			}
+			client.mu.VerifyFinality = fixtureFinality
+			if err := client.node.PublishSettlement(view); err != nil {
+				t.Fatal(err)
+			}
+			connect(t, client, gateway)
+			parent := client.commonHead()
+			err := client.pullFinalized(t.Context(), gateway.host.ID())
+			got := [2]int32{requests[0].Load(), requests[1].Load()}
+			bothFailed := tc.faults[0] != "" && tc.faults[1] != ""
+			if got != tc.want || client.node.Halted() || (err != nil) != bothFailed {
+				t.Fatalf("H%d, manifests %v, halted %t: %v", client.commonHead().H, got, client.node.Halted(), err)
+			}
+			if bothFailed {
+				if client.commonHead() != parent {
+					t.Fatal("failed preflight published a partial range")
+				}
+			} else if client.commonHead() != gateway.commonHead() {
+				t.Fatal("recovered head differs from signed history")
+			}
+		})
+	}
+}
+
+// Synthetic L1 facts isolate the installation and transport tests.
+// Live archive tests use the native verifier and actual registered proofs.
+func fixtureFinality(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, first da.BatchManifest) (bool, error) {
+	if o != nil || f.ProofConfigHash != (common.Hash{}) || instance == (common.Hash{}) || first.NetworkInstanceID != img.NetworkInstanceID() {
+		return false, errors.New("unexpected synthetic settlement")
+	}
+	return true, nil
+}
+
+func TestArchiveIndependentProofFallback(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	client := serviceAtGenesis(t, testGenesis, "")
+	check(client.bootstrap(ctx, unpackHistory(t, "consensus"), 2))
+	mirror := serviceAtGenesis(t, testGenesis, "")
+	id := common.Hash{1}
+	j, err := da.InstalledSignatureJournal(ctx, 1, 2, 1, client.image.Schedule, client.node.Records())
+	check(err)
+	a := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: id, VerifyingKeyID: id, FormatID: id, PublicValues: j.Bytes(), Proof: []byte{9}}
+	client.proofConfig = proofverify.SignatureRoutes{{NetworkInstanceID: j.NetworkInstanceID, ProtocolVersion: j.ProtocolVersion, SignatureProofVersion: 1, ProgramID: id, VerifyingKeyID: id, FormatID: id, MaxProofBytes: 1}}
+	client.proofVerifier = historyFixtureVerifier{j}
+	load := func(h uint64) (metisnode.EvidenceHeight, error) {
+		r, err := client.node.Records().InstalledReplay(h)
+		check(err)
+		b, err := client.node.ExportBundle(h)
+		check(err)
+		return metisnode.EvidenceHeight{Record: r, Witness: b.Witness, Source: b.Source}, nil
+	}
+	check(mirror.node.InstallSignatureRange(ctx, client.proofVerifier, &a, load))
+	mirror.handlers(ctx, true)
+	addr := peer.AddrInfo{ID: mirror.host.ID(), Addrs: mirror.host.Addrs()}
+	check(client.host.Connect(ctx, addr))
+	verify := func() error {
+		cur, err := client.replayArchive(ctx, addr.ID, client.node.History().GenesisArchiveCursor(), 2)
+		if err == nil && cur.Head != client.node.Head() {
+			t.Fatal("incorrect head")
+		}
+		return err
+	}
+	check(verify())
+	manifests, view := finalizedBatches(t, client)
+	t.Run("observer reconciles after proof audit", func(t *testing.T) {
+		observer := serviceAtGenesis(t, testGenesis, "")
+		observer.proofConfig, observer.proofVerifier = client.proofConfig, client.proofVerifier
+		observer.mu.VerifyFinality = func(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, first da.BatchManifest) (bool, error) {
+			_, err := fixtureFinality(o, img, instance, f, first)
+			return false, err
+		}
+		if err := observer.node.PublishSettlement(view); err != nil {
+			t.Fatal(err)
+		}
+		if err := observer.node.InstallFinalizedRange(ctx, manifests, load, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := observer.host.Connect(ctx, addr); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := observer.replayArchive(ctx, addr.ID, observer.node.History().GenesisArchiveCursor(), 2)
+		if err != nil || cur.Head != client.node.Head() || observer.node.Head() != cur.Head {
+			t.Fatal("audit changed the observer head", err)
+		}
+		proof, err := observer.node.History().SignatureEvidence(1)
+		if err != nil || proof == nil || observer.proofVerifier.Verify(ctx, j, proof) != nil {
+			t.Fatal("missing audited proof", err)
+		}
+		openWitnessValidator(t, observer)
+		if err := observer.node.CheckSigningHistory(observer.signer); err != nil || observer.signer.RetiredThrough() != 0 {
+			t.Fatal("expected reconciliation without retirement", err)
+		}
+	})
+	mirror.mu.VerifyFinality = fixtureFinality
+	check(mirror.node.PublishSettlement(view))
+	check(mirror.node.InstallFinalizedRange(ctx, manifests, nil, false))
+	page, err := client.host.HistoryAvailability(ctx, addr.ID, p2p.AvailabilityRequest{Height: 1})
+	check(err)
+	if page.HasRawSignatures || page.SignatureRange.Start != 1 || page.FinalizedRange.Start != 1 {
+		t.Fatal("missing coverage", page)
+	}
+	if err := verify(); err != nil {
+		t.Errorf("audit after adding second route failed: %v", err)
+	}
+	var requests atomic.Int32
+	mirror.host.ServeFinalizedManifests(func(common.Hash) ([]byte, error) {
+		requests.Add(1)
+		return nil, p2p.ErrMissingHistory
+	})
+	if err := verify(); err != nil || requests.Load() != 0 {
+		t.Errorf("audit without local finality requested %d unavailable Manifests: %v", requests.Load(), err)
+	}
+	check(client.node.PublishSettlement(view))
+	if err := verify(); err != nil || requests.Load() == 0 {
+		t.Errorf("missing peer Manifest blocked independent proof: %v", err)
 	}
 }

@@ -1018,8 +1018,12 @@ func TestPreparedRetryWithInterruptedReplacement(t *testing.T) {
 			if got, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, load); err != nil || !reflect.DeepEqual(got, first) {
 				t.Fatal("displaced the original frozen selection", err)
 			}
-			short, ok, err := a.selected(heads[0], slotKey(1))
-			if err != nil || !ok || short.Manifest.EndHeight != 1 {
+			page, err := a.List(0)
+			if err != nil || len(page.IDs) != 2 || page.IDs[0] != first.ID {
+				t.Fatal("lost frozen tasks", page, err)
+			}
+			short, err := a.Get(page.IDs[1])
+			if err != nil || short.Parent != heads[0] || short.Manifest.EndHeight != 1 {
 				t.Fatal("lost the interrupted replacement", err)
 			}
 			for _, id := range []common.Hash{first.ID, short.ID} {
@@ -2415,7 +2419,7 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 	coverage := RecoveryCoverage{manifests: SettledManifests{other.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
 	if err := a.ReleasePreparedSignatures(t.Context(), p.ID, SettlementTarget{}, coverage, func(uint64) (protocol.ReplayRecord, error) {
 		return r.ReplayInputs()
-	}); !errors.Is(err, errUnusableArtifact) {
+	}, allowPreparedRelease); !errors.Is(err, errUnusableArtifact) {
 		t.Error("retired original Batch against another H1", err)
 	}
 	if err := a.verifyFrozen(other, v1Schedule); err != nil {
@@ -2552,13 +2556,13 @@ func TestPreparedSignatureRetirement(t *testing.T) {
 	}
 	coverage := RecoveryCoverage{manifests: SettledManifests{longer.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
 	release := func(p Prepared, target SettlementTarget) error {
-		return a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed)
+		return a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed, allowPreparedRelease)
 	}
 	wrong := func(h uint64) (protocol.ReplayRecord, error) { r, e := installed(h); r.Header.Time++; return r, e }
-	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, coverage, wrong); err == nil {
+	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, coverage, wrong, allowPreparedRelease); err == nil {
 		t.Fatal("released unrelated history")
 	}
-	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, RecoveryCoverage{}, installed); err == nil {
+	if err := a.ReleasePreparedSignatures(t.Context(), first.ID, target, RecoveryCoverage{}, installed, allowPreparedRelease); err == nil {
 		t.Fatal("released without finalized coverage")
 	}
 	owner := common.Hash{9}
@@ -2685,7 +2689,7 @@ func TestRetiredBatchDeterministicCut(t *testing.T) {
 				t.Fatal("initial batch", err)
 			}
 			coverage := RecoveryCoverage{manifests: SettledManifests{old.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
-			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed); err != nil {
+			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed, allowPreparedRelease); err != nil {
 				t.Fatal(err)
 			}
 			policy.Through = end + 1
@@ -2738,6 +2742,57 @@ func TestRetiredBatchReplanning(t *testing.T) {
 		}
 		return r.ReplayInputs()
 	}
+	t.Run("earlier candidate after restart", func(t *testing.T) {
+		dir := t.TempDir()
+		a, err := OpenArchive(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := SettlementTarget{Instance: common.Hash{1}}
+		second := SettlementTarget{Instance: common.Hash{2}}
+		third := SettlementTarget{Instance: common.Hash{3}}
+		policy := CollectionPolicy{Through: 2, MaxWait: time.Minute,
+			InstalledHead: func(_ context.Context, h uint64) (protocol.Head, error) { return heads[h], nil },
+		}
+		long, err := a.Collect(t.Context(), heads[0], first, v1Schedule, policy, load)
+		if err != nil || long.Manifest.EndHeight != 2 {
+			t.Fatal("prepare H1-H2", err)
+		}
+		policy.Through = 1
+		short, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load)
+		if err != nil || short.Manifest.EndHeight != 1 {
+			t.Fatal("prepare H1", err)
+		}
+		coverage := RecoveryCoverage{manifests: SettledManifests{short.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
+		if err := a.ReleasePreparedSignatures(t.Context(), short.ID, second, coverage, installed, allowPreparedRelease); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		a, err = OpenArchive(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = a.Close() }()
+		policy.Through = 2
+		retired := func(_ context.Context, h uint64) ([]byte, error) {
+			t.Fatalf("requested retired source signature at H%d", h)
+			return nil, nil
+		}
+		for _, target := range []SettlementTarget{first, third} {
+			got, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, retired)
+			if err != nil || !reflect.DeepEqual(got, long) {
+				t.Fatal("lost intact earlier candidate", err)
+			}
+		}
+		if owners, err := a.inputOwners(long); err != nil || !owners[first.Key()] || !owners[third.Key()] || owners[second.Key()] {
+			t.Fatal("wrong owners after reuse", owners, err)
+		}
+		if _, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, retired); !errors.Is(err, ErrPreparedInputReleased) {
+			t.Fatal("replaced a retired target-specific selection", err)
+		}
+	})
 	for _, probe := range []string{"hit", "miss"} {
 		t.Run(probe, func(t *testing.T) {
 			dir := t.TempDir()
@@ -2753,7 +2808,7 @@ func TestRetiredBatchReplanning(t *testing.T) {
 				t.Fatal(err)
 			}
 			coverage := RecoveryCoverage{manifests: SettledManifests{old.Manifest}, accepted: common.Hash{7}, domains: [2]string{"a", "b"}}
-			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed); err != nil {
+			if err := a.ReleasePreparedSignatures(t.Context(), old.ID, owner, coverage, installed, allowPreparedRelease); err != nil {
 				t.Fatal(err)
 			}
 			if err := a.Close(); err != nil {
@@ -2794,6 +2849,482 @@ func TestRetiredBatchReplanning(t *testing.T) {
 			for _, err := range []error{directErr, cursorErr} {
 				if !errors.Is(err, ErrPreparedInputReleased) || !strings.Contains(err.Error(), old.ID.Hex()) || !strings.Contains(err.Error(), "Accepted") || strings.Contains(err.Error(), "--none") {
 					t.Error("expected diagnosis for a retired selection", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCrossTargetCandidateOrdering(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	freeze := func(target byte, end uint64, compress bool) Prepared {
+		t.Helper()
+		p, err := a.Collect(t.Context(), heads[0], SettlementTarget{Instance: common.Hash{target}}, v1Schedule, CollectionPolicy{Through: end, MaxWait: time.Minute, Compress: compress}, load)
+		if err != nil || p.Manifest.EndHeight != end {
+			t.Fatal(err)
+		}
+		return p
+	}
+	long := freeze(1, 2, true)
+	other := freeze(2, 2, false)
+	if long.ID == other.ID {
+		t.Fatal("expected two encodings")
+	}
+	if bytes.Compare(long.ID[:], other.ID[:]) > 0 {
+		long, other = other, long
+	}
+	short := freeze(3, 1, true)
+	policy := CollectionPolicy{Through: 2, MaxWait: time.Minute, ReadInstalled: load}
+	for i, want := range []Prepared{long, other, short} {
+		got, err := a.Collect(t.Context(), heads[0], SettlementTarget{Instance: common.Hash{byte(i + 4)}}, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) { return nil, errors.New("unexpected fresh read") })
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("candidate %d got %s want %s: %v", i, got.ID, want.ID, err)
+		}
+		if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', want.ID), 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOptionalBatchResumedPrefix(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	first, second := SettlementTarget{Instance: common.Hash{1}}, SettlementTarget{Instance: common.Hash{2}}
+	for _, tc := range []struct {
+		name                     string
+		differentPrefix, expired bool
+		wantReuse, wantPending   bool
+	}{
+		{name: "matching", wantReuse: true},
+		{name: "different H1", differentPrefix: true, wantPending: true},
+		{name: "expired", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := OpenArchive(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+			frozen, err := a.Collect(t.Context(), heads[0], first, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
+				return raw[h], nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix := raw[1]
+			if tc.differentPrefix {
+				r, err := protocol.DecodeRecord(prefix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Header.Time++
+				prefix, err = protocol.MarshalSSZ(r)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			unavailable := errors.New("H2 unavailable")
+			load := func(_ context.Context, h uint64) ([]byte, error) {
+				if h == 1 {
+					return prefix, nil
+				}
+				return nil, unavailable
+			}
+			policy.InstalledHead = func(context.Context, uint64) (protocol.Head, error) { return protocol.Head{}, nil }
+			if _, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load); !errors.Is(err, unavailable) {
+				t.Fatal("expected interrupted collection", err)
+			}
+			before, err := a.pendingCollection()
+			if err != nil || before.End != 1 || before.Target != second {
+				t.Fatal("missing accepted prefix", err)
+			}
+			if tc.expired {
+				expirePending(t, a)
+			}
+			policy.MaxWait = time.Hour
+			policy.InstalledHead = func(ctx context.Context, h uint64) (protocol.Head, error) {
+				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(before.Deadline) || h != 2 || tc.expired {
+					t.Fatalf("unexpected probe H%d at %s, original deadline %s", h, deadline, before.Deadline)
+				}
+				return heads[h], nil
+			}
+			got, err := a.Collect(t.Context(), heads[0], second, v1Schedule, policy, load)
+			switch {
+			case tc.wantReuse:
+				if err != nil || !reflect.DeepEqual(got, frozen) {
+					t.Fatal("lost frozen task", err)
+				}
+			case tc.wantPending:
+				if !errors.Is(err, unavailable) {
+					t.Fatal("adopted an inconsistent tail", err)
+				}
+			default:
+				if err != nil || got.Manifest.EndHeight != 1 || !got.CollectionStartedAt.Equal(before.First) {
+					t.Fatal("did not seal the original prefix", err)
+				}
+			}
+			after, err := a.pendingCollection()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantPending {
+				if !reflect.DeepEqual(after, before) {
+					t.Fatal("changed the pending prefix")
+				}
+			} else if !after.First.IsZero() {
+				t.Fatal("left the prefix active after selection")
+			}
+			owners, err := a.inputOwners(frozen)
+			if err != nil || !owners[first.Key()] || owners[second.Key()] != tc.wantReuse {
+				t.Fatal("incorrect shared custody", owners, err)
+			}
+		})
+	}
+}
+
+type preparedReads struct {
+	ethdb.KeyValueStore
+	reads map[string]int
+}
+
+func (db preparedReads) Get(key []byte) ([]byte, error) {
+	db.reads[string(key)]++
+	return db.KeyValueStore.Get(key)
+}
+
+func TestSelectedBatchCatchup(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	target := SettlementTarget{Instance: common.Hash{1}}
+	retired := errors.New("source retired H1")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"repair", nil},
+		{"retired", retired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			policy := CollectionPolicy{MaxWait: time.Minute}
+			freeze := func(owner SettlementTarget, end uint64) Prepared {
+				t.Helper()
+				policy.Through = end
+				p, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+				if err != nil || p.Manifest.EndHeight != end {
+					t.Fatal("freeze through", end, err)
+				}
+				return p
+			}
+			original := freeze(target, 2)
+			freeze(SettlementTarget{Instance: common.Hash{2}}, 1)
+			freeze(SettlementTarget{Instance: common.Hash{3}}, 3)
+			if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', original.ID), 0)); err != nil {
+				t.Fatal(err)
+			}
+			// H2 installs while the Builder probes the longer optional task.
+			// At that point H1 is intact but H1-H2 must take precedence.
+			caughtUp := false
+			policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
+				if h == 3 {
+					caughtUp = true
+					return protocol.Head{}, nil
+				}
+				if h == 2 && !caughtUp {
+					return protocol.Head{}, nil
+				}
+				return heads[h], nil
+			}
+			got, err := a.Collect(t.Context(), heads[0], target, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, tc.err) || err == nil && !reflect.DeepEqual(got, original) {
+				t.Fatalf("expected the selected task or its repair error, got H%d: %v", got.Manifest.EndHeight, err)
+			}
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			a, err = OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, ok, err := a.selected(heads[0], taskSlot(1, target))
+			if err != nil || !ok || !reflect.DeepEqual(after, original) {
+				t.Fatal("lost original selection on restart", err)
+			}
+			end, err := a.CoveredHead(heads[0], target, v1Schedule, func(h uint64) (protocol.Head, error) { return heads[h], nil })
+			if err != nil || tc.err == nil && end != heads[2] || tc.err != nil && end != heads[0] {
+				t.Fatal("incorrect coverage after repair", end.H, err)
+			}
+		})
+	}
+}
+
+func TestSelectedBatchCatchupAfterDamagedAlternative(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		otherEnd    uint64
+		onLocalRead bool
+	}{
+		{"during H3 probe", 3, false},
+		{"during local verification", 3, true},
+		{"only selected task eligible", 5, true}, // H5 exceeds the requested H4.
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSelectedBatchCatchup(t, tc.otherEnd, tc.onLocalRead)
+		})
+	}
+}
+
+func testSelectedBatchCatchup(t *testing.T, otherEnd uint64, onLocalRead bool) {
+	t.Helper()
+	raw, heads := mixedRecords(t)
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	a, err := OpenArchive(dir, false)
+	check(err)
+	defer func() { _ = a.Close() }()
+	owner := SettlementTarget{Instance: common.Hash{1}}
+	other := SettlementTarget{Instance: common.Hash{2}}
+	policy := CollectionPolicy{MaxWait: time.Minute, Through: 2, Compress: true}
+	original, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
+	check(err)
+	policy.Through = otherEnd
+	backup, err := a.Collect(t.Context(), heads[0], other, v1Schedule, policy, load)
+	check(err)
+	signature, err := a.PreparedInput(original.ID, 1, SignatureInput)
+	check(err)
+
+	// The online source stalls with a durable H1 replacement prefix.
+	policy.Through = 4
+	policy.InstalledHead = func(context.Context, uint64) (protocol.Head, error) { return protocol.Head{}, nil }
+	policy.WatchTail = func(uint64) {}
+	paused := errors.New("source paused")
+	_, err = a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if h > 1 {
+			return nil, paused
+		}
+		return load(ctx, h)
+	})
+	if !errors.Is(err, paused) {
+		t.Fatal("expected interrupted collection", err)
+	}
+	pending, err := a.pendingCollection()
+	check(err)
+	if pending.End != 1 || pending.expired() {
+		t.Fatal("missing durable H1 prefix")
+	}
+	// Both tasks lose the shared H1 object but retain its reference.
+	key, err := a.db.Get(proverInputRef(original.ID, 1, SignatureInput))
+	check(err)
+	shared, err := a.db.Get(proverInputRef(backup.ID, 1, SignatureInput))
+	check(err)
+	if !bytes.Equal(key, shared) {
+		t.Fatal("expected shared H1 signature")
+	}
+	object := objectKey('o', common.Hash(key))
+	check(a.db.Delete(object))
+	check(a.Close())
+	a, err = OpenArchive(dir, false)
+	check(err)
+
+	// Advance the source to H4 at the first read of the missing signature.
+	// This can happen after all optional headers have already been probed.
+	reads := make(map[string]int)
+	a.db = preparedReads{a.db, reads}
+	caughtUp := false
+	policy.InstalledHead = func(ctx context.Context, h uint64) (protocol.Head, error) {
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(pending.Deadline) {
+			t.Fatal("lost the original deadline", deadline)
+		}
+		if onLocalRead {
+			caughtUp = reads[string(object)] > 0
+		} else if h == 3 {
+			caughtUp = true
+		}
+		if h > 1 && !caughtUp {
+			return protocol.Head{}, nil
+		}
+		return heads[h], nil
+	}
+	policy.WatchTail = func(h uint64) { t.Fatalf("watched damaged task at H%d", h) }
+	got, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+		if !caughtUp && reads[string(object)] == 0 {
+			t.Fatalf("requested H%d before the source caught up", h)
+		}
+		return load(ctx, h)
+	})
+	check(err)
+	if !caughtUp || !reflect.DeepEqual(got, original) {
+		t.Fatalf("expected the original H2 task after catch-up, got H%d", got.Manifest.EndHeight)
+	}
+	check(a.Close())
+	a, err = OpenArchive(dir, false)
+	check(err)
+	selected, ok, err := a.selected(heads[0], taskSlot(1, owner))
+	check(err)
+	if !ok || !reflect.DeepEqual(selected, original) {
+		t.Fatal("lost the original selection on restart")
+	}
+	page, err := a.List(0)
+	check(err)
+	if len(page.IDs) != 3 {
+		t.Fatal("missing separately sealed H1 prefix", page.IDs)
+	}
+	prefix, err := a.Get(page.IDs[2])
+	check(err)
+	if prefix.Manifest.EndHeight != 1 || !prefix.CollectionStartedAt.Equal(pending.First) {
+		t.Fatal("incorrect replacement prefix", prefix.Manifest.EndHeight)
+	}
+	for _, task := range []struct {
+		id     common.Hash
+		target SettlementTarget
+	}{{original.ID, owner}, {backup.ID, other}, {prefix.ID, owner}} {
+		owned, err := a.Get(task.id)
+		check(err)
+		owners, err := a.inputOwners(owned)
+		check(err)
+		data, err := a.PreparedInput(task.id, 1, SignatureInput)
+		check(err)
+		if len(owners) != 1 || !owners[task.target.Key()] || !bytes.Equal(data, signature) {
+			t.Fatal("incorrect custody or signature", task.id, owners)
+		}
+	}
+}
+
+func TestWatchBeforeOptionalRepair(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	ctx := t.Context()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+	policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+	original, err := a.Collect(ctx, heads[0], SettlementTarget{Instance: common.Hash{1}}, v1Schedule, policy, load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Through = 1
+	short, err := a.Collect(ctx, heads[0], SettlementTarget{Instance: common.Hash{2}}, v1Schedule, policy, load)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', short.ID), 0)); err != nil {
+		t.Fatal(err)
+	}
+	var watched uint64
+	ready := false
+	policy.Through = 2
+	policy.WatchTail = func(h uint64) { watched = h }
+	policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
+		if h == 2 && !ready {
+			return protocol.Head{}, nil
+		}
+		return heads[h], nil
+	}
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	policy.ReadInstalled = func(ctx context.Context, h uint64) ([]byte, error) {
+		if h != 1 || watched != 2 {
+			t.Fatalf("repair at H%d began with watch H%d", h, watched)
+		}
+		// The watcher cancels the outstanding signed read on catch-up.
+		ready = true
+		cancel()
+		return nil, ctx.Err()
+	}
+	owner := SettlementTarget{Instance: common.Hash{3}}
+	if _, err := a.Collect(attempt, heads[0], owner, v1Schedule, policy, load); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	got, err := a.Collect(ctx, heads[0], owner, v1Schedule, policy, func(context.Context, uint64) ([]byte, error) { t.Fatal("unnecessary signed read"); return nil, nil })
+	if err != nil || !reflect.DeepEqual(got, original) {
+		t.Fatal("lost complete task", err)
+	}
+}
+
+func TestFutureSelectedTailKeepsCoverage(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	for _, mode := range []string{"existing short task", "local deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := t.Context()
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			check(err)
+			defer func() { _ = a.Close() }()
+			load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
+			owner := SettlementTarget{Instance: common.Hash{1}}
+			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+			original, err := a.Collect(ctx, heads[0], owner, v1Schedule, policy, load)
+			check(err)
+			if mode == "existing short task" {
+				short := policy
+				short.Through = 1
+				_, err := a.Collect(ctx, heads[0], SettlementTarget{Instance: common.Hash{2}}, v1Schedule, short, load)
+				check(err)
+			}
+			policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) {
+				if h == 2 {
+					return protocol.Head{}, nil
+				}
+				return heads[h], nil
+			}
+			policy.MaxWait = time.Nanosecond
+			_, err = a.Collect(ctx, heads[0], owner, v1Schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+				if mode == "existing short task" || h != 1 {
+					t.Fatalf("unexpected signed H%d", h)
+				}
+				return load(ctx, h)
+			})
+			if !errors.Is(err, ErrSelectedTailPending) {
+				t.Fatal("expected pending selection", err)
+			}
+			check(a.Close())
+			a, err = OpenArchive(dir, false)
+			check(err)
+			installed := func(h uint64) (protocol.Head, error) { return heads[h], nil }
+			end, err := a.CoveredHead(heads[0], owner, v1Schedule, installed)
+			check(err)
+			if end != heads[2] {
+				t.Errorf("temporary 404 shortened coverage to H%d", end.H)
+			}
+			page, err := a.List(0)
+			check(err)
+			if len(page.IDs) != 2 || page.IDs[0] != original.ID {
+				t.Fatal("missing custody after restart")
+			}
+			if mode == "local deadline" {
+				key := append(objectKey(inputOwnerPrefix, page.IDs[1]), owner.Key()...)
+				if ref, err := a.db.Get(key); err != nil || len(ref) != 0 {
+					t.Fatal("lost locally sealed prefix", err)
 				}
 			}
 		})

@@ -61,10 +61,12 @@ func (s *service) maintainSignatures(ctx context.Context, manual bool) (bool, er
 		return false, err
 	}
 	coverage, err := da.VerifyRecoveryPair(pair, target, func(a da.RecoveryArchive) (da.SettledManifests, error) {
-		return recoveryarchive.Verify(ctx, s.image, s.retention.SettlementRoute, a.Root, target)
+		return recoveryarchive.Verify(ctx, s.image, s.retention.SettlementRoute, a.Root, target, s.node)
 	})
 	if err != nil {
-		return false, err
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return false, s.revokeOnHalt(err)
 	}
 	settled, _, _ := coverage.Settlement()
 	s.lastSignatureAudit = time.Now()
@@ -106,7 +108,7 @@ func (s *service) signatureTarget(view *node.History, p node.SignatureProgress, 
 func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p node.SignatureProgress, coverage da.RecoveryCoverage) (bool, error) {
 	settled, _, _ := coverage.Settlement()
 	// The heights of the settlement are attached and reclaimed together.
-	m := da.BatchManifest{StartHeight: settled.First().StartHeight, EndHeight: settled.Last().EndHeight}
+	m := settled.Span()
 	// State rotation and history exports use the same lock ordering as witness GC.
 	release, err := s.pin(ctx)
 	if err != nil {
@@ -117,10 +119,23 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 		release()
 		return false, err
 	}
+	if err := s.withWriter(func(w chainWriter) error {
+		return w.attachFinalized(ctx, m.EndHeight, attach)
+	}); err != nil {
+		release()
+		return false, err
+	}
+	// Attachment can invalidate cached evidence. Open the new interval
+	// before taking the transport or installation lock.
+	prune, err := s.node.PrepareSignaturePrune(ctx, coverage)
+	if err != nil {
+		release()
+		return false, err
+	}
 	var changed, compaction, retired bool
 	reclaim := func() error {
-		return s.withWriter(func(w chainWriter) error {
-			if err := w.attachFinalized(ctx, m.EndHeight, attach); err != nil {
+		return s.withWriter(func(chainWriter) error {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if err := s.checkSignatureDuties(coverage); err != nil {
@@ -128,7 +143,7 @@ func (s *service) reclaimSignatures(ctx context.Context, view *node.History, p n
 			}
 			var gc, retirement error
 			if p.Through < m.EndHeight {
-				gc = s.node.PruneSignatureBatch(ctx, coverage, s.retention.SignatureHistory)
+				gc = prune(s.retention.SignatureHistory)
 				changed = gc == nil
 				compaction = changed
 			}

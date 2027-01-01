@@ -5,22 +5,21 @@ import (
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/l1source"
-	"github.com/metisl2/metis/l1source/checkpoint"
 )
 
 // WithSafePublications verifies the selected Accepted storage and publication
 // chain under one common Ethereum Safe block. replay may stage the result in
 // isolation. The returned hash authorizes a point-in-time report only, and
 // only after the original block is reconfirmed in the common Safe prefix.
-func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, references string, through uint64, id common.Hash, replay func([]SettlementPublication) error) (common.Hash, error) {
+func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, references string, through uint64, id common.Hash, replay func([]publication.Settlement) error) (common.Hash, error) {
 	if through == 0 || id == (common.Hash{}) {
 		return common.Hash{}, errors.New("specific Safe Accepted height and ID required")
 	}
-	r, err := readRoute(routeFile, image)
+	r, err := publication.ReadRoute(routeFile, image)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -29,7 +28,7 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 		return common.Hash{}, err
 	}
 	authority := image.SourceAuthority()
-	_, finalized, err := referenceFinality(ctx, authority, primary, independent)
+	_, finalized, err := publication.ReferenceFinality(ctx, authority, primary, independent)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -52,44 +51,7 @@ func WithSafePublications(ctx context.Context, image *genesis.Image, routeFile, 
 	if at.Number < r.FromBlock {
 		return common.Hash{}, errors.New("common Safe execution predates settlement deployment")
 	}
-	// The independent reference also serves the historical receipt and state
-	// openings, as in finalized publication collection.
-	proxy, err := r.proof(ctx, right, at.Hash, checkpoint.AcceptedProofSlots(through))
-	if err != nil {
-		return common.Hash{}, err
-	}
-	target, acceptedID, err := checkpoint.VerifyAcceptedAt(header.Root, r.AcceptedRoute, through, proxy)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	if acceptedID != id {
-		return common.Hash{}, errors.New("common Safe view authenticates a different AcceptedID")
-	}
-	event := rangeAcceptedEvent
-	ranges, err := collectPublicationRanges(ctx, right, event, r, at.Number, through)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	carriers, err := verifyPublicationChain(ctx, r, at, ranges,
-		func(ctx context.Context, number uint64) (*types.Header, error) {
-			return l1source.ExecutionHeader(ctx, right, number)
-		},
-		func(ctx context.Context, h *types.Header, logs []types.Log, carriers map[l1Event]publicationCarrier) error {
-			opened, err := readExecutionBlock(ctx, right, h)
-			if err != nil {
-				return err
-			}
-			proxy, err := r.proof(ctx, right, h.Hash(), checkpoint.AcceptedProofSlots(0))
-			if err != nil {
-				return err
-			}
-			return verifyPublicationBlock(r, h, opened, proxy, logs, carriers)
-		},
-	)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	settlements, err := verifyPublicationRanges(image, event, r, ranges, carriers, target, id)
+	settlements, err := publication.VerifySafe(ctx, image, r, right, header, through, id)
 	if err != nil {
 		return common.Hash{}, err
 	}

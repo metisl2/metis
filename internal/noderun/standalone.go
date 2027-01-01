@@ -47,6 +47,12 @@ func PrepareObserver(dir string, requested *Config, importingSnapshot bool) (*Ob
 	if !locked {
 		return nil, fmt.Errorf("standalone node directory %q is already in use", dir)
 	}
+	if pending, err := storage.PendingReplay(dir); err != nil || pending != "" {
+		if pending != "" {
+			err = consensus.ErrSafetyHalt
+		}
+		return nil, errors.Join(err, lock.Close())
+	}
 	if fresh {
 		err = prepareObserverFiles(dir, o.Config, o.Image, !importingSnapshot)
 	} else if _, err = networkKey(dir, false); err != nil {

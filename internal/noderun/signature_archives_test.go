@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -18,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testkeys"
@@ -26,15 +29,18 @@ import (
 	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/dastore"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/recoveryarchive"
 	"github.com/metisl2/metis/internal/replay"
 	"github.com/metisl2/metis/internal/replay/settled"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/node"
+	"github.com/metisl2/metis/p2p"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/snapshot"
 	"github.com/metisl2/metis/storage"
 )
 
@@ -90,7 +96,7 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}, Batches: []l1sync.BatchPublication{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
+	b := publication.Settlement{Accepted: checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}, Batches: []publication.Batch{{BatchID: id, Manifest: m, BlobVersionedHashes: hashes}}}
 	encoded, err := m.ABIEncode()
 	if err != nil {
 		t.Fatal(err)
@@ -134,57 +140,97 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		if err := recoveryarchive.RestoreSettlement(t.Context(), img, root, n, b); err != nil {
 			return err
 		}
-		logCount := 0
-		for h := uint64(1); h <= head.H; h++ {
-			want, err := src.node.Records().InstalledHeadAt(h)
+		if n.Head() != head {
+			t.Fatal("signed archive head")
+		}
+		inputs, keys, err := da.RecoverLocatedBatch(m, hashes, img.Schedule, func(i int) (da.MatchedBlob, error) {
+			data, err := os.ReadFile(filepath.Join(root, dastore.BlobKey(m.NetworkInstanceID, id, i)))
 			if err != nil {
+				return da.MatchedBlob{}, err
+			}
+			return da.MatchBlob(data, hashes[i])
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scratch := t.TempDir()
+		if err := img.Install(scratch); err != nil {
+			t.Fatal(err)
+		}
+		unsigned, err := node.OpenNode(scratch, img)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unsigned.Close() }()
+		for id, k := range keys {
+			if err := unsigned.RetainPublicKey(protocol.KeyRecord{Algorithm: k.Algorithm, KeyID: id}, k.PublicKey); err != nil {
 				t.Fatal(err)
 			}
-			got, err := n.Records().InstalledHeadAt(h)
-			if err != nil || got != want {
-				t.Fatalf("recovered head H%d: %v", h, err)
-			}
-			if _, err := n.Records().InstalledRecord(h); !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
-				t.Fatalf("unexpected raw signatures at H%d: %v", h, err)
-			}
-			header := src.node.GetHeader(want.ExecutionHash, want.E)
-			wantReceipts, _, err := src.node.ExecutionChain().BlockReceipts(header)
-			if err != nil {
+		}
+		for i := range inputs {
+			if err := unsigned.ApplyAcceptedReplay(t.Context(), &inputs[i]); err != nil {
 				t.Fatal(err)
 			}
-			gotReceipts, _, err := n.ExecutionChain().BlockReceipts(header)
-			if err != nil || !reflect.DeepEqual(gotReceipts, wantReceipts) {
-				t.Fatalf("receipt or log differs at H%d: %v", h, err)
+		}
+		for _, restored := range []*node.Node{n, unsigned} {
+			n := restored
+			logCount := 0
+			for h := uint64(1); h <= head.H; h++ {
+				want, err := src.node.Records().InstalledHeadAt(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := n.Records().InstalledHeadAt(h)
+				if err != nil || got != want {
+					t.Fatalf("recovered head H%d: %v", h, err)
+				}
+				raw, err := n.Records().InstalledRecord(h)
+				if n == unsigned {
+					if !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+						t.Fatalf("unexpected raw signatures at H%d: %v", h, err)
+					}
+				} else if err != nil || !bytes.Equal(raw, prefix[h-1]) {
+					t.Fatalf("mounted signed record differs at H%d: %v", h, err)
+				}
+				header := src.node.GetHeader(want.ExecutionHash, want.E)
+				wantReceipts, _, err := src.node.ExecutionChain().BlockReceipts(header)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotReceipts, _, err := n.ExecutionChain().BlockReceipts(header)
+				if err != nil || !reflect.DeepEqual(gotReceipts, wantReceipts) {
+					t.Fatalf("receipt or log differs at H%d: %v", h, err)
+				}
+				for _, r := range gotReceipts {
+					logCount += len(r.Logs)
+				}
 			}
-			for _, r := range gotReceipts {
-				logCount += len(r.Logs)
+			if logCount == 0 {
+				t.Fatal("rotation history must exercise nonempty logs")
 			}
-		}
-		if logCount == 0 {
-			t.Fatal("rotation history must exercise nonempty logs")
-		}
-		if missing, err := n.History().MissingReplayPublicKeys(); err != nil || len(missing) != 0 {
-			t.Fatal("incomplete registered keys", missing, err)
-		}
-		for _, w := range reveals.KeyRevealWitnesses {
-			key, err := n.PublicKey(protocol.KeyRecord{KeyID: w.Reveal.KeyID, Algorithm: w.Reveal.Algorithm})
-			if err != nil || !bytes.Equal(key, w.PublicKey) {
-				t.Fatal("rotated opening", err)
+			if missing, err := n.History().MissingReplayPublicKeys(); err != nil || len(missing) != 0 {
+				t.Fatal("incomplete registered keys", missing, err)
 			}
-			if _, found := n.KeyRevealSidecar(w.Reveal); found {
-				t.Fatal("DA carried raw PoP")
+			for _, w := range reveals.KeyRevealWitnesses {
+				key, err := n.PublicKey(protocol.KeyRecord{KeyID: w.Reveal.KeyID, Algorithm: w.Reveal.Algorithm})
+				if err != nil || !bytes.Equal(key, w.PublicKey) {
+					t.Fatal("rotated opening", err)
+				}
+				if _, found := n.KeyRevealSidecar(w.Reveal); n == unsigned && found {
+					t.Fatal("DA carried raw PoP")
+				}
 			}
-		}
-		// This next-height check uses only the result header and signature.
-		// Its Validator opening must already have been recovered from the DA.
-		if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: protocol.NativeSignature(history.Steps[2].RetiredResultSignature)}, nil); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
-			t.Fatal("retired Validator signature", err)
-		}
-		if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: successor.Signature}, nil); err != nil {
-			t.Fatal("current Validator signature", err)
-		}
-		if err := n.Import(t.Context(), history.Steps[2].Record); err != nil || n.Head().H != head.H+1 {
-			t.Fatal("native successor after DA recovery", err)
+			// This next-height check uses only the result header and signature.
+			// Its Validator opening must already have been recovered from the DA.
+			if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: protocol.NativeSignature(history.Steps[2].RetiredResultSignature)}, nil); !errors.Is(err, protocol.ErrInvalidSignatureValues) {
+				t.Fatal("retired Validator signature", err)
+			}
+			if err := n.ObserveNextHeader(protocol.SignedHeader{Header: successor.Header, Signature: successor.Signature}, nil); err != nil {
+				t.Fatal("current Validator signature", err)
+			}
+			if err := n.Import(t.Context(), history.Steps[2].Record); err != nil || n.Head().H != head.H+1 {
+				t.Fatal("native successor after DA recovery", err)
+			}
 		}
 		return nil
 	}
@@ -208,7 +254,16 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 	for i := range blobs {
 		put(pair[0].Root, dastore.BlobKey(m.NetworkInstanceID, id, i), blobs[i][:])
 	}
+	// This synthetic settlement has no authenticated program. Require
+	// each domain to supply its own signed material. Reproduce the prior
+	// unsigned assertions on an isolated conditional replay below.
 	for _, a := range pair {
+		if err := recover(a.Root); err == nil || !strings.Contains(err.Error(), "SIGNATURE_AUTH_PENDING") {
+			t.Fatal("missing native signature", err)
+		}
+		for i, data := range prefix {
+			put(a.Root, fmt.Sprintf("history/%d.ssz", i+1), data)
+		}
 		if err := recover(a.Root); err != nil {
 			t.Fatal(err)
 		}
@@ -220,9 +275,23 @@ func TestIndependentSignatureArchiveRecovery(t *testing.T) {
 		t.Fatal("corrupt blob position or cause lost", err)
 	}
 	f := protocol.FinalizedRange{BatchCommitment: commitment, Head: head.BlockAnchor(), Outbox: &box}
-	if _, err := recoveryarchive.Verify(t.Context(), img, "missing-route", pair[0].Root, f); err == nil {
+	if _, err := recoveryarchive.Verify(t.Context(), img, "missing-route", pair[0].Root, f, src.node); err == nil {
 		t.Fatal("unauthenticated publication accepted")
 	}
+}
+
+func archiveFinalizedRange(t *testing.T, fixture string, b publication.Settlement) protocol.FinalizedRange {
+	t.Helper()
+	checkpoint, err := jsonfile.Read[struct {
+		Checkpoint struct {
+			ID           common.Hash
+			Registration struct{ HistoryVersion protocol.HistoryVersion }
+		}
+	}](filepath.Join(fixture, "window", "accepted-"+b.AcceptedID.Hex()+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, ProofConfigHash: b.Accepted.ProofConfigHash, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox}
 }
 
 // Run with a two-range settlement fixture produced by tools/da. The publication
@@ -242,12 +311,12 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err := s.bootstrap(ctx, history, 5); err != nil {
 		t.Fatal(err)
 	}
-	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, "next.verified-publication.json"))
+	tail, err := jsonfile.Read[publication.Settlement](filepath.Join(fixture, "next.verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	evidence := filepath.Join(fixture, "publication-evidence-next")
-	batches, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID)
+	batches, err := publication.VerifyFinalized(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID, publication.ExactEndpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,18 +329,11 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	}
 	var facts []protocol.FinalizedRange
 	for _, b := range batches {
-		checkpoint, err := jsonfile.Read[struct {
-			Checkpoint struct {
-				ID           common.Hash
-				Registration struct{ HistoryVersion protocol.HistoryVersion }
-			}
-		}](filepath.Join(fixture, "window", "accepted-"+b.AcceptedID.Hex()+".json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, archiveFinalizedRange(t, fixture, b))
 	}
-	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+	connectFinalityFixture(t, s, fixture, route)
+	view := protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}
+	if err := s.node.PublishSettlement(view); err != nil {
 		t.Fatal(err)
 	}
 	pair := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
@@ -341,10 +403,73 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if err := os.WriteFile(withheld, complete, 0600); err != nil {
 		t.Fatal(err)
 	}
+	d := archiveIntervals{
+		root: fixture, source: source, history: history, route: route, evidence: evidence,
+		s: s, pubs: batches, view: view,
+	}
+	t.Run("mounted endpoints", func(t *testing.T) { d.checkMounts(t, pair) })
+	t.Run("sparse audit", d.checkSparseAudit)
+	t.Run("rotated recovery approval", d.checkRotation)
+	t.Run("offline signature proof", d.checkOfflineProof)
+	t.Run("independent unsigned mounts", func(t *testing.T) {
+		for _, a := range pair {
+			t.Run(a.FailureDomain, func(t *testing.T) {
+				// Only this restore gets an unsigned copy. Later custody
+				// checks still use the original, independent mounts.
+				mount := t.TempDir()
+				if err := os.CopyFS(mount, os.DirFS(a.Root)); err != nil {
+					t.Fatal(err)
+				}
+				signed, err := filepath.Glob(filepath.Join(mount, "history", "*.ssz"))
+				if err != nil || uint64(len(signed)) != tail.Accepted.H {
+					t.Fatalf("expected H1-H%d signed fixture, got %d files: %v", tail.Accepted.H, len(signed), err)
+				}
+				for _, path := range signed {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				dir := t.TempDir()
+				if err := s.image.Install(dir); err != nil {
+					t.Fatal(err)
+				}
+				dst, err := node.OpenNode(dir, s.image)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = dst.Close() }()
+				verified, err := publication.VerifyFinalized(ctx, s.image, route, filepath.Join(mount, "finality"), tail.Accepted.H, tail.AcceptedID, publication.ExactEndpoint)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, interval := range verified {
+					if !interval.AllowsUnsigned() {
+						t.Fatal("fixture needs approved intervals")
+					}
+					if err := recoveryarchive.RestoreSettlement(ctx, s.image, mount, dst, interval); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if dst.Head() != s.node.Head() {
+					t.Fatal("mounted recovery differs from signed head")
+				}
+				for h := uint64(1); h <= dst.Head().H; h++ {
+					if _, err := dst.Records().InstalledRecord(h); !errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+						t.Fatalf("H%d unexpectedly signed: %v", h, err)
+					}
+				}
+			})
+		}
+	})
 	wrong := facts[0]
 	wrong.Head.ExecutionRoot[0] ^= 1
-	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
+	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong, s.node); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") {
 		t.Fatal("substituted finalized state root", err)
+	}
+	wrong = facts[0]
+	wrong.ProofConfigHash[0] ^= 1
+	if _, err := recoveryarchive.Verify(ctx, s.image, route, pair[0].Root, wrong, s.node); err == nil || !strings.Contains(err.Error(), "different Accepted endpoint") || s.node.Halted() {
+		t.Fatal("substituted historical program", err)
 	}
 	if changed, err := s.maintainSignatures(ctx, true); err != nil || !changed {
 		t.Fatal("complete archives", changed, err)
@@ -418,6 +543,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 	if _, err := s.node.Records().InstalledRecord(p.Through); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		t.Fatal("last sidecar still available", err)
 	}
+	checkCommittedSource(t, s, http.StatusGone)
 	if err := recoveryarchive.ReleasePrepared(ctx, s.image, s.node, prepared, route, mounts, first, 1); err != nil {
 		t.Fatal("release completed Submitter duty", err)
 	}
@@ -434,11 +560,278 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 			t.Fatal("lost independent coverage record", receipt, err)
 		}
 	}
+	t.Run("unapproved Gateway fallback", func(t *testing.T) {
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		remote, client := serviceAtGenesis(t, source, ""), serviceAtGenesis(t, source, "")
+		check := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(remote.bootstrap(ctx, history, 5))
+		remote.handlers(ctx, true)
+		var requests atomic.Int64
+		remote.host.Handle(p2p.History, func(id peer.ID, raw []byte) ([]byte, error) {
+			requests.Add(1)
+			return remote.history.Manifest(id, raw)
+		})
+		connectFinalityFixture(t, client, fixture, route)
+		client.retention.FinalityEvidence = t.TempDir()
+		for _, b := range batches {
+			raw, err := b.Batches[0].Manifest.ABIEncode()
+			check(err)
+			check(os.WriteFile(filepath.Join(client.retention.FinalityEvidence, b.Accepted.BatchCommitment.Hex()+".manifest.abi"), raw, 0600))
+		}
+		check(client.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}))
+		addr := peer.AddrInfo{ID: remote.host.ID(), Addrs: remote.host.Addrs()}
+		check(client.host.Connect(ctx, addr))
+		check(client.reconcile(ctx, addr, remote.node.Head(), nil, true))
+		if client.node.Head() != remote.node.Head() || requests.Load() != 0 {
+			t.Fatalf("signed fallback to H%d requested %d range witnesses", client.node.Head().H, requests.Load())
+		}
+		for h := uint64(1); h <= 5; h++ {
+			_, err := client.node.Records().InstalledRecord(h)
+			check(err)
+		}
+	})
+	t.Run("peer after signature retirement", func(t *testing.T) {
+		client := serviceAtGenesis(t, source, "")
+		connectFinalityFixture(t, client, fixture, route)
+		if err := client.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.host.Connect(ctx, peer.AddrInfo{ID: s.host.ID(), Addrs: s.host.Addrs()}); err != nil {
+			t.Fatal(err)
+		}
+		pin := os.Getenv("METIS_RECOVERY_APPROVAL")
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		if err := client.pullFinalized(ctx, s.host.ID()); !errors.Is(err, publication.ErrSignatureAuthPending) || !strings.Contains(err.Error(), "SIGNATURE_AUTH_PENDING") || client.node.Head().H != 0 || client.node.Halted() {
+			t.Fatal("unapproved peer history", err)
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+		for _, f := range facts {
+			if err := client.pullFinalized(ctx, s.host.ID()); err != nil {
+				t.Fatal(err)
+			}
+			head := client.node.Head()
+			box, err := client.node.InstalledOutbox(head)
+			if err != nil || head.BlockAnchor() != f.Head || box != *f.Outbox {
+				t.Fatal("peer did not reach exact Accepted endpoint", err)
+			}
+			if _, err := client.node.Records().InstalledRecord(head.H); !errors.Is(err, storage.ErrSignedRecordUnavailable) {
+				t.Fatal("expected detached replay", err)
+			}
+		}
+		want := s.node.Head()
+		if client.node.Head() != want {
+			t.Fatal("incomplete peer recovery")
+		}
+		if err := client.node.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Cold start cannot rely on the remote peer or the settlement index.
+		reopen := func() *node.Node {
+			t.Helper()
+			n, err := node.OpenNode(client.dataDir, client.image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n.Head() != want || n.Halted() {
+				t.Fatal("lost installed head")
+			}
+			return n
+		}
+		journal, err := testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = journal.Close() }()
+		profile, err := jsonfile.Read[map[string]json.RawMessage](pin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		profile["AllowSigning"] = json.RawMessage("false")
+		data, err := json.Marshal(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "observer.json")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Warm the exact H5 journal fence, then change only local approval.
+		// The original signer and its CL store stay open throughout.
+		checkArchiveError(t, s.node.CheckSigningHistory(s.signer))
+		t.Setenv("METIS_RECOVERY_APPROVAL", path)
+		if err := s.node.CheckSigningHistory(s.signer); err == nil || s.node.Halted() || s.signer.RetiredThrough() != p.Through {
+			t.Fatal("cached retirement retained signer authorization", err)
+		}
+		n := reopen()
+		if err := n.CheckSigningHistory(journal); err == nil || n.Halted() || !strings.Contains(err.Error(), "signer approval") {
+			t.Fatal("observer resumed signing", err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+		checkArchiveError(t, s.node.CheckSigningHistory(s.signer))
+		n = reopen()
+		t.Run("rotate across finalized suffix", func(t *testing.T) {
+			first := facts[0]
+			index, err := publication.ReadNativeOpening(filepath.Join(fixture, "accepted-finality"), first.ID, first.RegisteredID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dep, err := publication.ReadRoute(route, client.image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trust := snapshot.Trust{Route: dep.AcceptedRoute, RegisteredID: first.RegisteredID, AcceptedID: first.ID, HistoryVersion: first.HistoryVersion}
+			job, err := n.History().PrepareStateRotation(ctx, trust, index.Registration, index.Target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := job.Close(); err != nil || n.Head() != want || n.Halted() {
+				t.Fatal("preparation changed installed history", err)
+			}
+		})
+		if err := n.CheckSigningHistory(journal); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		if n, err = node.OpenNode(client.dataDir, client.image); err == nil {
+			_ = n.Close()
+			t.Fatal("reopened after revocation")
+		}
+		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+		// Tamper only with the first certificate. A genuine later endpoint
+		// and valid per-record hashes must not authorize that earlier range.
+		db, err := pebble.New(filepath.Join(client.dataDir, "genesis", "cl"), 16, 16, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certKey := append([]byte("installed-finality/"), facts[0].ID.Bytes()...)
+		raw, err := db.Get(certKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cert map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &cert); err != nil {
+			t.Fatal(err)
+		}
+		var opening publication.NativeOpening
+		if err := json.Unmarshal(cert["Opening"], &opening); err != nil {
+			t.Fatal(err)
+		}
+		opening.Index.Registry.Proxy.StorageProof = nil
+		cert["Opening"], err = json.Marshal(opening)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err = json.Marshal(cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(db.Put(certKey, raw), db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if n, err = node.OpenNode(client.dataDir, client.image); err == nil {
+			_ = n.Close()
+			t.Fatal("missing intermediate registry opening accepted")
+		}
+	})
+	t.Run("earlier signer approval withdrawn", func(t *testing.T) {
+		if err := s.node.Close(); err != nil {
+			t.Fatal(err)
+		}
+		c := node.Coordinator{VerifyFinality: func(o *publication.NativeOpening, img *genesis.Image, instance common.Hash, f protocol.FinalizedRange, m da.BatchManifest) (bool, error) {
+			signing, err := o.VerifyReplay(img, instance, f, m)
+			return signing && f.ID != facts[0].ID, err
+		}}
+		n, err := c.Open(ctx, s.dataDir, s.image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = n.Close() }()
+		if err := n.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
+			t.Fatal(err)
+		}
+		if err := n.CheckSigningHistory(s.signer); err == nil || !strings.Contains(err.Error(), "signer approval") || n.Halted() {
+			t.Fatal("H5 retirement covered missing H2 authority", err)
+		}
+		t.Run("Prepared custody", func(t *testing.T) {
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A competing partition can intersect part of each interval.
+			if err := n.CheckSignatureRelease(ctx, 2, 4, deployment.Instance); err == nil || !strings.Contains(err.Error(), "signer approval") {
+				t.Fatal("later approval authorized an overlapping Batch", err)
+			}
+			check(n.CheckSignatureRelease(ctx, 3, 4, deployment.Instance))
+			dir := filepath.Join(t.TempDir(), "prepared")
+			check(os.CopyFS(dir, os.DirFS(filepath.Join(fixture, "archive"))))
+			a, err := da.OpenArchive(dir, false)
+			check(err)
+			inputs := func() [2][]byte {
+				var result [2][]byte
+				for i := range result {
+					raw, err := a.PreparedInput(first, uint64(i+1), da.SignatureInput)
+					check(err)
+					if len(raw) == 0 {
+						t.Fatal("empty Prepared signature")
+					}
+					result[i] = bytes.Clone(raw)
+				}
+				return result
+			}
+			before := inputs()
+			blob, err := a.Blob(first, 0)
+			check(err)
+			release := recoveryarchive.ReleasePrepared(ctx, s.image, n, a, route, mounts, first, 1)
+			check(a.Close())
+			a, err = da.OpenArchive(dir, false)
+			check(err)
+			defer func() { check(a.Close()) }()
+			got, err := a.Blob(first, 0)
+			check(err)
+			if release == nil || !strings.Contains(release.Error(), "signer approval") || !reflect.DeepEqual(before, inputs()) || !reflect.DeepEqual(blob, got) {
+				t.Fatal("withdrawn H2 approval must preserve both signatures and the Blob", release)
+			}
+			c.VerifyFinality = nil
+			check(recoveryarchive.ReleasePrepared(ctx, s.image, n, a, route, mounts, first, 1))
+			if _, err := a.PreparedInput(first, 1, da.SignatureInput); !errors.Is(err, da.ErrPreparedInputReleased) {
+				t.Fatal("restoring approval failed to release the retained task", err)
+			}
+		})
+	})
 	t.Logf("Through H%d, %d sidecars, %d logical bytes; last CL and signer compaction file deltas %+d and %+d bytes", p.Through, p.RemovedSidecars, p.ReleasedBytes, s.lastSignatureDiskDelta, s.lastSignerDiskDelta)
 
 }
 
-func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publications []l1sync.SettlementPublication) {
+func archiveBlobSource(t *testing.T, fixture, name string, p publication.Settlement) replay.BlobSources {
+	t.Helper()
+	blob, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
+	if err != nil || len(blob) != len(kzg4844.Blob{}) {
+		t.Fatalf("expected one %s Blob: %v", name, err)
+	}
+	index := p.Batches[0].BeaconBlobs[0][0].Index
+	data := make([]hexutil.Bytes, index+1)
+	data[index] = blob
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string][]hexutil.Bytes{"data": data})
+	}))
+	t.Cleanup(server.Close)
+	return replay.BlobSources{Beacon: []l1source.Reference{{BeaconURL: server.URL}}}
+}
+
+func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publications []publication.Settlement) {
 	ctx := t.Context()
 	dst, history := t.TempDir(), filepath.Join(fixture, "history")
 	// Match signed H1-H2 to the first finalized settlement. A missing Blob
@@ -446,28 +839,13 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 	if _, err := replay.Signed(ctx, s.image, dst, history, history, 2, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	resume := func(p []l1sync.SettlementPublication, sources replay.BlobSources) error {
+	resume := func(p []publication.Settlement, sources replay.BlobSources) error {
 		return replay.Finalized(ctx, io.Discard, s.image, dst, history, "", true, p, sources)
 	}
 	if err := resume(publications, replay.BlobSources{}); err == nil || errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("missing evidence: %v", err)
 	}
-	source := func(name string, p l1sync.SettlementPublication) replay.BlobSources {
-		t.Helper()
-		blob, err := os.ReadFile(filepath.Join(fixture, name+".blobs"))
-		if err != nil || len(blob) != len(kzg4844.Blob{}) {
-			t.Fatalf("expected one %s Blob: %v", name, err)
-		}
-		index := p.Batches[0].BeaconBlobs[0][0].Index
-		data := make([]hexutil.Bytes, index+1)
-		data[index] = blob
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_ = json.NewEncoder(w).Encode(map[string][]hexutil.Bytes{"data": data})
-		}))
-		t.Cleanup(server.Close)
-		return replay.BlobSources{Beacon: []l1source.Reference{{BeaconURL: server.URL}}}
-	}
-	if err := resume(publications[:1], source("first", publications[0])); err != nil {
+	if err := resume(publications[:1], archiveBlobSource(t, fixture, "first", publications[0])); err != nil {
 		t.Fatal(err)
 	}
 	cursor := filepath.Join(dst, "genesis", "da-replay-checkpoint.json")
@@ -507,7 +885,7 @@ func checkFinalizedOverlap(t *testing.T, s *service, fixture string, publication
 	if err != nil || local.H != 3 || local.BlockID == official.BlockID {
 		t.Fatalf("expected two distinct H3 records: %v", err)
 	}
-	err = resume(publications, source("next", publications[1]))
+	err = resume(publications, archiveBlobSource(t, fixture, "next", publications[1]))
 	gap, ok := errors.AsType[*settled.Gap](err)
 	if !errors.Is(err, consensus.ErrSafetyHalt) || !ok || gap.Height != 3 || gap.BatchID != publications[1].Batches[0].BatchID {
 		t.Fatalf("expected a finalized conflict at H3: %v", err)
@@ -546,9 +924,9 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	img := src.image
 	records := testarchive.Records(t, validatorRotationHistory)
 	root := t.TempDir()
-	var batches []l1sync.BatchPublication
+	var batches []publication.Batch
 	var settled da.SettledManifests
-	for _, raw := range records[:2] {
+	for height, raw := range records[:2] {
 		if err := src.node.Import(t.Context(), raw); err != nil {
 			t.Fatal(err)
 		}
@@ -568,7 +946,10 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		files := map[string][]byte{dastore.ManifestKey(m.NetworkInstanceID, id): encoded}
+		files := map[string][]byte{
+			dastore.ManifestKey(m.NetworkInstanceID, id): encoded,
+			fmt.Sprintf("history/%d.ssz", height+1):      raw,
+		}
 		for i := range blobs {
 			files[dastore.BlobKey(m.NetworkInstanceID, id, i)] = blobs[i][:]
 		}
@@ -581,7 +962,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		batches = append(batches, l1sync.BatchPublication{BatchID: id, Manifest: m, BlobVersionedHashes: hashes})
+		batches = append(batches, publication.Batch{BatchID: id, Manifest: m, BlobVersionedHashes: hashes})
 		settled = append(settled, m)
 	}
 	head := src.node.Head()
@@ -593,7 +974,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 	if err != nil || settled.Check() != nil || commitment == batches[0].BatchID || commitment == batches[1].BatchID {
 		t.Fatal("settlement commitment", err)
 	}
-	restore := func(s l1sync.SettlementPublication) (protocol.Head, error) {
+	restore := func(s publication.Settlement) (protocol.Head, error) {
 		t.Helper()
 		dir := t.TempDir()
 		if err := img.Install(dir); err != nil {
@@ -608,13 +989,13 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		return n.Head(), err
 	}
 	accepted := checkpoint.VerifiedAccepted{StateAnchor: head.Anchor(box), BatchCommitment: commitment}
-	if got, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches}); err != nil || got != head {
+	if got, err := restore(publication.Settlement{Accepted: accepted, Batches: batches}); err != nil || got != head {
 		t.Fatal("two Batches of one settlement", got, err)
 	}
-	if _, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: batches[:1]}); err == nil {
+	if _, err := restore(publication.Settlement{Accepted: accepted, Batches: batches[:1]}); err == nil {
 		t.Fatal("a settlement restored without its second Batch")
 	}
-	if _, err := restore(l1sync.SettlementPublication{Accepted: accepted, Batches: []l1sync.BatchPublication{batches[1], batches[0]}}); err == nil {
+	if _, err := restore(publication.Settlement{Accepted: accepted, Batches: []publication.Batch{batches[1], batches[0]}}); err == nil {
 		t.Fatal("a settlement restored with its Batches out of order")
 	}
 	// The same history reaches the same head from either grouping; only the
@@ -628,7 +1009,7 @@ func TestArchiveRecoveryOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	alone, _ := da.BatchCommitment([]common.Hash{batches[0].BatchID})
-	if got, err := restore(l1sync.SettlementPublication{Accepted: checkpoint.VerifiedAccepted{StateAnchor: first.Anchor(firstBox), BatchCommitment: alone}, Batches: batches[:1]}); err != nil || got != first {
+	if got, err := restore(publication.Settlement{Accepted: checkpoint.VerifiedAccepted{StateAnchor: first.Anchor(firstBox), BatchCommitment: alone}, Batches: batches[:1]}); err != nil || got != first {
 		t.Fatal("first Batch settled alone", got, err)
 	}
 }
@@ -648,7 +1029,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	history := filepath.Join(fixture, "history")
 	s := serviceAtGenesis(t, filepath.Join(fixture, "source"), "")
 	s.handlers(ctx, true)
-	tail, err := jsonfile.Read[l1sync.SettlementPublication](filepath.Join(fixture, target+".verified-publication.json"))
+	tail, err := jsonfile.Read[publication.Settlement](filepath.Join(fixture, target+".verified-publication.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +1037,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	evidence := filepath.Join(fixture, "publication-evidence-"+target)
-	settlements, err := l1sync.VerifyPublications(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID)
+	settlements, err := publication.VerifyFinalized(ctx, s.image, route, evidence, tail.Accepted.H, tail.AcceptedID, publication.ExactEndpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,21 +1064,12 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 	}
 	pair := []da.RecoveryArchive{{FailureDomain: "a", Root: t.TempDir()}, {FailureDomain: "b", Root: t.TempDir()}}
 	var facts []protocol.FinalizedRange
-	var several *l1sync.SettlementPublication
+	var several *publication.Settlement
 	var withheld string
 	var complete []byte
 	for i := range settlements {
 		b := &settlements[i]
-		checkpoint, err := jsonfile.Read[struct {
-			Checkpoint struct {
-				ID           common.Hash
-				Registration struct{ HistoryVersion protocol.HistoryVersion }
-			}
-		}](filepath.Join(fixture, "window", "accepted-"+b.AcceptedID.Hex()+".json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		facts = append(facts, protocol.FinalizedRange{Head: b.Accepted.BlockAnchor, BatchCommitment: b.Accepted.BatchCommitment, ID: b.AcceptedID, RegisteredID: checkpoint.Checkpoint.ID, HistoryVersion: checkpoint.Checkpoint.Registration.HistoryVersion, Outbox: &b.Accepted.Outbox})
+		facts = append(facts, archiveFinalizedRange(t, fixture, *b))
 		if len(b.Batches) > 1 && several == nil {
 			several = b
 		}
@@ -748,6 +1120,7 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	connectFinalityFixture(t, s, fixture, route)
 	if err := s.node.PublishSettlement(protocol.SettlementFacts{Network: s.image.NetworkInstanceID(), Genesis: s.image.Commitments.GenesisBlockID, Instance: deployment.Instance, Finalized: &tail.Accepted.BlockAnchor, FinalizedID: tail.AcceptedID, FinalizedRecords: facts}); err != nil {
 		t.Fatal(err)
 	}
@@ -830,4 +1203,19 @@ func TestFinalizedArchiveMaintenanceOfSeveralBatches(t *testing.T) {
 		}
 	}
 	t.Logf("settlements=%d, Batches of the settlement of several=%d (H%d..H%d), released through H%d, sidecars=%d, bytes=%d", len(settlements), len(several.Batches), first, several.Accepted.H, p.Through, p.RemovedSidecars, p.ReleasedBytes)
+}
+
+func connectFinalityFixture(t *testing.T, s *service, fixture, route string) {
+	t.Helper()
+	deployment, err := publication.ReadRoute(route, s.image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.node.SetFinalitySource(func(f protocol.FinalizedRange) (*publication.NativeOpening, error) {
+		index, err := publication.ReadNativeOpening(filepath.Join(fixture, "accepted-finality"), f.ID, f.RegisteredID)
+		if err != nil {
+			return nil, err
+		}
+		return &publication.NativeOpening{Route: deployment.Identity, Index: index}, nil
+	})
 }

@@ -9,7 +9,8 @@ accepted=$(jq -er .acceptedID "$work/$name.accepted.json")
 through=$(jq -er .height "$work/$name.accepted.json")
 evidence="$work/publication-evidence-$name"
 run=$(mktemp -d "$work/replay-fault.XXXXXX")
-go build -o "$run/" ./cmd/metis-node ./cmd/metis-da
+export METIS_RECOVERY_APPROVAL="$work/recovery-approval.json"
+go build -tags metis_dev_recovery -o "$run/" ./cmd/metis-node ./cmd/metis-da
 common=(--network "$work/source" --route "$work/route.json" --accepted-id "$accepted" --through "$through")
 cp -R "$evidence" "$run/corrupt"
 publication=$(jq -er '.Ranges[0].Batches[0].Register.blockNumber' "$evidence/publications.json")

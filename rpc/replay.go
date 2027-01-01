@@ -95,7 +95,7 @@ type ReplayInput struct {
 // The result holds the signed record and the replay record, which can pass
 // the 32 MiB a geth WebSocket client reads by default: see node-rpc.md.
 func (a *nativeAPI) GetReplayInput(ctx context.Context, height hexutil.Uint64) (*ReplayInput, error) {
-	in, err := a.read().ReplayInput(ctx, uint64(height))
+	in, err := a.read(ctx).ReplayInput(ctx, uint64(height))
 	if err != nil {
 		return nil, replayError(err)
 	}
@@ -180,7 +180,7 @@ func (a *nativeAPI) GetReplayWitness(ctx context.Context, height, part hexutil.U
 	if uint64(part) > ^uint64(0)/replayWitnessPartBytes {
 		return nil, invalidParams(chainview.ErrWitnessPartSpan.Error())
 	}
-	raw, err := a.read().ReplayWitnessPart(ctx, uint64(height), uint64(part)*replayWitnessPartBytes, replayWitnessPartBytes)
+	raw, err := a.read(ctx).ReplayWitnessPart(ctx, uint64(height), uint64(part)*replayWitnessPartBytes, replayWitnessPartBytes)
 	return raw, replayError(err)
 }
 

@@ -3,10 +3,12 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb"
 )
 
 func TestWitnessArchiveSegments(t *testing.T) {
@@ -50,5 +52,53 @@ func TestWitnessArchiveSegments(t *testing.T) {
 	}
 	if w, err := ReadWitness(context.Background(), db, 2); err != nil || !bytes.Equal(w, raw) {
 		t.Fatal("neighbor", err)
+	}
+}
+
+type boundedConflictStore struct {
+	ethdb.KeyValueStore
+	interrupt bool
+	writes    int
+}
+
+func (db *boundedConflictStore) Put(key, value []byte) error {
+	if len(value) > 8<<20 {
+		return errors.New("oversized conflict write")
+	}
+	db.writes++
+	if db.interrupt && db.writes == 2 {
+		return errors.New("interrupted page")
+	}
+	return db.KeyValueStore.Put(key, value)
+}
+
+func TestConflictEvidencePages(t *testing.T) {
+	for _, size := range []int{37, 8 << 20, 16 << 20, (16 << 20) + 7} {
+		db := &boundedConflictStore{KeyValueStore: rawdb.NewMemoryDatabase()}
+		raw := bytes.Repeat([]byte{0x5a}, size)
+		raw[size-1]++
+		if size > 8<<20 {
+			db.interrupt = true
+			if err := StoreConflictEvidence(db, raw); err == nil || db.writes != 2 {
+				t.Fatal("expected interruption on second page", err)
+			}
+			if ok, err := HasConflictEvidence(db); err != nil || ok {
+				t.Fatal("incomplete evidence published", err)
+			}
+			db.interrupt = false
+		}
+		if err := StoreConflictEvidence(db, raw); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := HasConflictEvidence(db); err != nil || !ok {
+			t.Fatal("missing durable halt", err)
+		}
+		got, err := ReadConflictEvidence(db)
+		if err != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("evidence differs for %d bytes: %v", size, err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

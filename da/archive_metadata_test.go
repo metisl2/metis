@@ -11,6 +11,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
+
+	"github.com/metisl2/metis/protocol"
 )
 
 type failPreparedRead struct {
@@ -138,6 +140,65 @@ func TestPreparedMetadataReplanning(t *testing.T) {
 			policy.Through = 2
 			if got, err := collect(owner); err != nil || !reflect.DeepEqual(got, old) {
 				t.Fatal("original task or PreparedAt changed", err)
+			}
+		})
+	}
+}
+
+func TestFrozenForkUnavailableSelection(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	ctx := t.Context()
+	target := func(id byte) SettlementTarget { return SettlementTarget{Instance: common.Hash{id}} }
+	for _, mode := range []string{"missing metadata", "storage failure"} {
+		t.Run(mode, func(t *testing.T) {
+			a, err := OpenArchive(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			freeze := func(start, end uint64, id byte) Prepared {
+				t.Helper()
+				p, err := a.Collect(ctx, heads[start-1], target(id), v1Schedule, CollectionPolicy{Through: end, MaxWait: time.Minute},
+					func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p
+			}
+			long := freeze(1, 3, 1)
+			tail := freeze(4, 4, 1)
+			short := freeze(1, 2, 2)
+			// Target 3 already owns H3-H4 after an earlier H2 acceptance.
+			// After rollback to H0 only the shorter fork encounters that slot.
+			prior := freeze(3, 4, 3)
+			key := objectKey('m', prior.ID)
+			readFailure := errors.New("read failed")
+			if mode == "storage failure" {
+				a.db = failPreparedRead{a.db, key, readFailure}
+			} else if err := a.db.Delete(key); err != nil {
+				t.Fatal(err)
+			}
+			policy := CollectionPolicy{Through: 4, MaxWait: time.Minute, InstalledHead: func(_ context.Context, h uint64) (protocol.Head, error) { return heads[h], nil }}
+			got, err := a.SelectFrozenChain(ctx, heads[0], target(3), v1Schedule, policy)
+			if mode == "storage failure" {
+				if !errors.Is(err, readFailure) {
+					t.Fatal("masked storage failure", err)
+				}
+				return
+			}
+			if err != nil || len(got) != 2 || got[0].ID != long.ID || got[1].ID != tail.ID {
+				t.Fatal("lost complete path", err)
+			}
+			owners, err := a.inputOwners(short)
+			if err != nil || owners[target(3).Key()] {
+				t.Fatal("acquired custody of unused path", owners, err)
+			}
+			slot := taskSlot(3, target(3))
+			if id, err := a.db.Get(slot); err != nil || !bytes.Equal(id, prior.ID[:]) {
+				t.Fatal("replaced damaged selection", err)
+			}
+			if _, err := a.Collect(ctx, heads[2], target(3), v1Schedule, policy, nil); !errors.Is(err, errUnusableArtifact) {
+				t.Fatal("ignored required selection", err)
 			}
 		})
 	}

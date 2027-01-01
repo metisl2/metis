@@ -45,6 +45,8 @@ The execution times come from the first and last `BuildContext.ExecutionTime` va
 
 Durably archive each full signed record and its history inputs before freezing an unsigned Batch. DA publication can proceed while signature proof work is pending. The prover uses the same frozen interval and maintains independent admission limits for signing work and sidecar bytes. Worker retries reuse the fixed input commitment. Select proof resource limits and backlog thresholds after measuring the approved prover. A proof outage blocks Settlement and accumulates retained witnesses.
 
+For offline input export require the exact finalized AcceptedID at the last selected height, authenticate its full publication prefix and match the requested contiguous Batch suffix by Manifest in publication order. Before opening output files, check every shared AcceptedID in the authenticated prefix against local finality as in [Finality §12.1](finality.md#121-native-endpoint-verification-and-t21), including endpoints before the selected suffix. Match each included endpoint and Outbox against installed state. Preserve a confirmed conflict and halt. A halted node cannot export inputs in either mode. Equal final states with different Batch boundaries do not qualify. By default export reads the live route.
+
 The optional `metis-da inputs export --transitions FILE` stream uses `History.WriteTransition` and `History.TransitionWitness` on each installed unsigned record. The summary and Blob export alone require no retained execution Witness. The [local stream](../../../spec/da-proven-replay.json) contains one JSON object per H in Manifest order. `Replay` is canonical unsigned SSZ, `Witness` is joint RLP, `Header` is the selected execution opening or empty, and `Requests` is the ordered array for that opening, including an explicit empty array. Encode byte strings as `0x`-prefixed hex. Include `BAL` exactly for NORMAL. `Source` carries the JSON History Witness for an UPDATE. `StateReplay::advance_export` consumes one row in the approved Batch context. The caller checks the complete interval, the two folded commitments and the separately authorized signing relation. The exporter binds the height and record before loading the joint Witness and source. NORMAL opens canonical Header, requests and BAL. An execution hash or size penalty opens only its candidate Header and requests. Other CL-only heights supply no execution opening, even when querying their inherited E returns earlier requests. The signed archive additionally requires the corresponding signature sidecar. Missing retained material is a gap at that H.
 
 ## Signature journal and aggregation
@@ -92,13 +94,50 @@ The external prover supplies the approved standalone verification binary and pro
 
 Archive history peers serve one-height discovery pages via `history/availability`. The first page selects a Common Head, and subsequent requests pin that height and BlockID. A page includes the retained replay bounds, the requested record identity when available and whether the complete native signed record can be reconstructed. For a covered height the page also advertises the complete signature interval and ArtifactID, or the finalized interval and BatchCommitment, when the endpoint fits the pinned view. Peers then serve `history/replay-records` for one exact height, parent BlockID, result BlockID and RecordHash. The SSZ response is a history object manifest, followed by the existing bounded chunk transport using content kind 3. The receiver checks chunk and object integrity, canonical RecordHash, height, network, header identity and BodyRoot. An Accepted-only peer can serve these bytes; the caller supplies its historical evidence and executes the record before installation.
 
+## Authentication of retained history
+
+For [rotated observers](../protocol/node.md#831-materials-required-for-the-recovery-closure-must-be-included),
+authenticate historical inputs before trusting them in queries, conflict
+decisions, Builder and proof inputs, archive recovery, export or release.
+An original record binds the canonical input, signer openings and signatures
+to the installed historical roles. A signed Header authenticates its
+Validator. A standalone proof binds the verified artifact and journal to
+its complete installed obligations. A finalized certificate or offline
+publication binds the Accepted endpoint, Outbox and every ordered Batch
+commitment to the same records. Reconcile all retained references. A valid
+alternative can supply missing permission within its actual coverage.
+It cannot excuse a corrupt bound certificate. An approved certificate
+remains usable when the standalone artifact is unavailable and its
+reference agrees.
+
+Reuse only successful interval checks in bounded process memory for the
+same installed history, generation, kind and evidence identity. Check the
+requested row, references and current purpose-specific approval on use.
+Invalidate affected results on repair, replacement, binding or custody
+changes. Coalesce concurrent work and honor cancellation. Pin history for
+verification outside the installation lock and recheck publication
+conditions under that lock. Never persist a cache grant. Signer approval,
+journal retirement, two independent archive checks and Prepared custody
+release retain their separate requirements, including partial overlaps.
+
 ## Online range installation
 
 Use the [history source selection rules](../network/sync.md#scheduling-history-from-remote-progress) for auxiliary records, chunks, witnesses, relays and public keys. A transaction inventory advertisement alone supplies none of these capabilities. Independent key providers remain eligible even if they hold no replay records.
 
-A peer can offer an SSZ Signature Proof covering the next missing height through `history/authentication-evidence`. The response identifies the entire journal interval, ArtifactID and chunk manifest (content kind 4). The receiver checks its locally approved verifier route, downloads canonical records and witnesses, and resolves every NORMAL reveal opening by its network-bound KeyID. A history bundle may carry an empty signed-record field when the canonical record is separately addressed. For a finalized range, the local Settlement verifier supplies AcceptedID, RegisteredID, BatchCommitment, Head and Outbox. Fetch `<BatchCommitment>.manifest.abi` locally or via `history/finalized-manifest`. It concatenates 1–64 canonical 256-byte Manifests in order (256–16,384 bytes). Recompute every BatchID, the list commitment and the height, time and parent links. Reject an empty, truncated, reordered or extra list. Recompute each Batch’s replay and authentication commitments. The independent signature service request limit does not restrict the finalized height span.
+A peer can offer an SSZ Signature Proof covering the next missing height through `history/authentication-evidence`. The response identifies the entire journal interval, ArtifactID and chunk manifest (content kind 4). The receiver checks its locally approved verifier route, downloads canonical records and witnesses, and resolves every NORMAL reveal opening by its network-bound KeyID. A history bundle may carry an empty signed-record field when the canonical record is separately addressed. For a finalized range, the local Settlement verifier supplies AcceptedID, RegisteredID, ProofConfigHash, BatchCommitment, Head and Outbox. Fetch `<BatchCommitment>.manifest.abi` locally or via `history/finalized-manifest`. It concatenates 1–64 canonical 256-byte Manifests in order (256–16,384 bytes). Recompute every BatchID, the list commitment and the height, time and parent links. Reject an empty, truncated, reordered or extra list. Recompute each Batch’s replay and authentication commitments. The independent signature service request limit does not restrict the finalized height span.
 
-An installed prefix contributes its original canonical inputs. For a Genesis-starting interval crossing a local snapshot, recover the prefix with canonical records, parent-state witnesses and source evidence. Match the entire reconstructed Common Head to the authenticated snapshot before executing any missing successor. An interval whose earlier parent cannot be authenticated requires alternate evidence or a different complete interval. Starting at the installed head, the node executes the missing suffix against each authenticated parent in isolated witness databases. It checks source succession, historical roles, ordered obligations, finalized anchors and all required openings before writing an installation intent. The intent retains the exact inputs, source histories, expected heads and evidence identity. A per-height progress row tracks durable CL/EL preparation. One final CL batch publishes Common Head and proof coverage. On restart the node completes the selected intent before serving the recovered head. An independent signature proof contributes historical authentication only. Settlement labels continue to derive from the local L1 view.
+Retain the native L1 finality, registration, Registry and Accepted openings
+with the ordered Manifests in the local installation certificate. The node
+authenticates them under the deployment and historical program for that
+interval before publication, on intent recovery and when reopening installed
+coverage. Recompute the commitments from the canonical records, including
+the staged successors of a pending intent. A peer advertisement, cached
+RecordHash or recovery cursor grants no authority. An observer may have
+permission to replay without permission to sign. Recheck every dependency
+of a signing journal, including retired intervals before its latest fence.
+Keep native UPDATE Witnesses for both roles.
+
+An installed prefix contributes its original canonical inputs. For a Genesis-starting interval crossing a local snapshot, recover the prefix with canonical records, parent-state witnesses and source evidence. Match the entire reconstructed Common Head to the authenticated snapshot before downloading or executing a missing successor. Preserve a CL-only source observation above the installed publication across this handoff. A different reconstructed Head alone invalidates the attempt. Independently authenticated contradictory finality still requires a halt. An interval whose earlier parent cannot be authenticated requires alternate evidence or a different complete interval. Starting at the installed head, the node executes the missing suffix against each authenticated parent in isolated witness databases. It checks source succession, historical roles, ordered obligations, finalized anchors and all required openings before writing an installation intent. The intent retains the exact inputs, source histories, expected heads and evidence identity. A per-height progress row tracks durable CL/EL preparation. One final CL batch publishes Common Head and proof coverage. On restart the node completes the selected intent before serving the recovered head. An independent signature proof contributes historical authentication only. Settlement labels continue to derive from the local L1 view.
 
 An observed uninstalled header, pending native commit, or observed auction must resolve before proof installation. Signing nodes hold the journal lock across publication and require the missing suffix to be free of local signing or delivery responsibilities. Where responsibilities exist, native replay applies the signer's reconciliation rules. Replacement evidence and the per-height proof references for its verified overlap publish in the same CL batch. Uncovered heights retain their prior references. Native sidecars in an installed prefix retain their independent custody and GC rules.
 
@@ -114,7 +153,25 @@ The Safe replay command rechecks the sampled L1 block in both references' common
 
 For finalized recovery, authenticate the specific Accepted record and its Ethereum finality, bind it to the entire ordered list and anchors, and replay the canonical DA from an independently authenticated parent. Verify the required historical facts, derive the same obligations and compare the full post-anchor before installing the entire range atomically. Finalized recovery uses the accepted aggregate proof through its Settlement evidence and can proceed after the intermediate signing material is pruned. Recover each NORMAL reveal public key from its Batch dictionary and persist the validated openings before publishing the recovered generation. Preserve independent slashing evidence and require verified DA archive recoverability before pruning signing witnesses.
 
+Codec 1 commits to the original `PublicationPlan`. An UPDATE still needs the native History Witness that authenticates the successor and opens that exact commitment. An inherited publication uses its verified parent. The Blob, an Accepted cursor and an exported range summary cannot supply a missing UPDATE opening. Recovering it from DA alone would require a separately specified carrier and historical activation rules.
+
+A resumed interval can skip Blob retrieval after its evidence and installed
+commitments reopen. Authenticate any supplied UPDATE against its original
+parent. Read the publication committed by the installed execution header
+at H−1, including inheritance across CL-only results. Retained records
+before the state rotation anchor remain checkable without reconstructing
+ledger state. A failed match to the publication plan can still disclose a
+contradiction with a retained L1 observation, including a CL-only candidate.
+Reauthenticate both openings before preserving the evidence and halting.
+A malformed substitute alone leaves the previous checkpoint retryable.
+
 The Go node installs finalized unsigned replay into an isolated offline workspace. After the full requested prefix matches its specific Accepted checkpoints, the CLI publishes the closed databases and cursor with an atomic workspace switch. A failed run leaves the previous Common Head installed. An authenticated conflict remains durable across restart. The recovered workspace can start as an observer, and it can export snapshots from its retained replay inputs and historical source Witnesses. Production integration of the approved Signature and aggregation Guests, verification keys, verifier and resource limits remains a release gate.
+
+Reopen the published descriptor and reauthenticate its complete L1 evidence. For intervals eligible for deferral, an authenticated identity permits endpoint comparison only. Before reporting recovery, skipping a resumed interval or publishing a recovered prefix, authenticate every required installed interval, including its local Manifest commitments and record bindings. Live authorization checks retain the verified deployment, interval identities and the first use and approval of each historical program. A policy change affects checks from that program’s first interval onward. Keep the complete proof on disk.
+
+For a confirmed settlement conflict, encode the proof against pinned history outside the installation lock. Recheck the conflicting checkpoint identity or anchor under the lock. Publish the halt marker only after writing all required evidence. Register and sync a complete offline workspace before opening it for replay. Under the destination lock, replay and observer adoption must inspect any interrupted generation. An unreadable CL blocks use. A clean interruption permits retry. An authenticated halt blocks adoption and remains discoverable until transfer succeeds. Offline maintenance checks the same evidence under the installed CL lock before opening the node.
+
+Transfer the evidence to the retained CL or to the fresh destination before emitting the replay report. Keep the previous Common Head installed. In a fresh destination, register the closed generation for retry and sync the directory before reopening the staged CL. Write the complete evidence to a temporary file in the destination, sync and close it, rename it atomically and sync the destination directory. Retry pending publication under the destination lock before accepting another replay.
 
 The Prepared archive stores the canonical replay, complete signature sidecar and ordered signer openings as three immutable SSZ objects per height. A Batch and height pin each object by its kind and content digest. Freeze commits these references and their objects before publishing the Prepared index. Check the height on read, bind the sidecar to the replay RecordHash and signature count, and match the ordered signer keys to the role KeyIDs. Before counting a Batch as usable, compare each pinned replay with the corresponding record recovered from its Blobs.
 

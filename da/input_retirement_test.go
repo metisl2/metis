@@ -13,6 +13,8 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
+func allowPreparedRelease() error { return nil }
+
 func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 	raw, heads := mixedRecords(t)
 	load := func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil }
@@ -73,7 +75,7 @@ func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 			if err := a.db.Put(key, other); err != nil {
 				t.Fatal(err)
 			}
-			if err := a.ReleasePreparedSignatures(t.Context(), p.ID, owner, coverage, installed); !errors.Is(err, errUnusableArtifact) {
+			if err := a.ReleasePreparedSignatures(t.Context(), p.ID, owner, coverage, installed, allowPreparedRelease); !errors.Is(err, errUnusableArtifact) {
 				t.Error("retirement accepted a mismatched signature reference", err)
 			}
 			if err := a.Close(); err != nil {
@@ -95,7 +97,7 @@ func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 			if _, err := a.PreparedInput(p.ID, 1, SignatureInput); err != nil {
 				t.Fatal("failed retirement lost custody", err)
 			}
-			if err := a.ReleasePreparedSignatures(t.Context(), p.ID, owner, coverage, installed); err != nil {
+			if err := a.ReleasePreparedSignatures(t.Context(), p.ID, owner, coverage, installed, allowPreparedRelease); err != nil {
 				t.Fatal("retire after restoring original reference", err)
 			}
 			if ok, err := a.db.Has(objectKey('o', common.Hash(original))); err != nil || ok {
@@ -172,14 +174,36 @@ func TestPreparedKeyRevealWitnesses(t *testing.T) {
 		if _, err := collect(); !errors.Is(err, errUnusableArtifact) || a.handoffErr != nil {
 			t.Errorf("reused or staged a repair with %d PoPs: %v", n, err)
 		}
-		if err := a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed); !errors.Is(err, errUnusableArtifact) {
+		if err := a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed, allowPreparedRelease); !errors.Is(err, errUnusableArtifact) {
 			t.Fatalf("retired %d PoPs: %v", n, err)
 		}
 	}
 	if err := a.db.Put(ref, original); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed); err != nil {
+	if err := a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed, nil); err == nil {
+		t.Fatal("Prepared retirement requires current approval")
+	}
+	// Revoke permission during the read, after any preflight has passed.
+	withdrawn := errors.New("Prepared authority withdrawn")
+	approved := true
+	read := func(h uint64) (protocol.ReplayRecord, error) {
+		approved = false
+		return installed(h)
+	}
+	authorize := func() error {
+		if !approved {
+			return withdrawn
+		}
+		return nil
+	}
+	if err := a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, read, authorize); !errors.Is(err, withdrawn) {
+		t.Fatal("Prepared retirement ignored withdrawn authorization", err)
+	}
+	if got, err := a.PreparedInput(p.ID, 2, SignatureInput); err != nil || !bytes.Equal(got, data) {
+		t.Fatal("failed retirement changed the witness", err)
+	}
+	if err := a.ReleasePreparedSignatures(t.Context(), p.ID, target, coverage, installed, allowPreparedRelease); err != nil {
 		t.Fatal("retire restored witnesses", err)
 	}
 

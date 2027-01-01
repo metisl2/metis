@@ -9,6 +9,7 @@ import (
 	"log"
 	"math"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,6 +28,16 @@ type commitSource struct {
 	capacity *Capacity
 	url      string
 	schedule protocol.Schedule
+
+	// Only the collector requests signatures. A 410 survives admission
+	// pauses and parent refreshes until the Builder passes that height.
+	retired map[uint64]error
+}
+
+// Each live Builder keeps its own view of the node's retired inputs
+// across successive collections. A one-shot read needs no shared state.
+func newLiveSource(url string, schedule protocol.Schedule, capacity *Capacity) commitSource {
+	return commitSource{url: url, schedule: schedule, capacity: capacity, retired: make(map[uint64]error)}
 }
 
 func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
@@ -39,6 +50,9 @@ func (s commitSource) readCommit(ctx context.Context, height uint64, headerOnly 
 		u += "?form=header"
 	}
 	b, err := prepared.ReadObject(ctx, u, 2*protocol.MaxRecordBytes)
+	if errors.Is(err, prepared.ErrHistoryGone) {
+		return protocol.Head{}, nil, fmt.Errorf("signed record at H%d: %w, use an Archive", height, err)
+	}
 	if err != nil {
 		return protocol.Head{}, nil, err
 	}
@@ -105,29 +119,131 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 	return nil
 }
 
-func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
-	_, raw, err := s.wait(ctx, height)
-	return raw, err
+// The archive identifies the earliest usable pending tail. The parent
+// watcher can also check it while a signed read is blocked.
+type collectionSource struct {
+	commitSource
+	missing   atomic.Uint64
+	deadlines chan time.Time
+	notified  time.Time
 }
 
-func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
+var errTailInstalled = errors.New("frozen tail installed")
+
+const readRetryInterval = time.Second
+
+func (s commitSource) collection() *collectionSource {
+	return &collectionSource{commitSource: s, deadlines: make(chan time.Time, 1)}
+}
+
+func (s *collectionSource) probe(ctx context.Context, height uint64) (protocol.Head, error) {
 	for {
-		if s.capacity != nil && !s.capacity.space() {
-			select {
-			case <-ctx.Done():
-				return protocol.Head{}, nil, context.Cause(ctx)
-			case <-time.After(time.Second):
-				continue
-			}
+		head, err := s.installedHead(ctx, height)
+		// Only a future height allows a shorter collection. An outage
+		// says nothing about whether the original Batch can be reused.
+		if errors.Is(err, prepared.ErrObjectNotFound) {
+			return protocol.Head{}, nil
 		}
-		head, raw, err := s.read(ctx, height)
 		if !prepared.TemporarilyUnavailable(err) {
-			return head, raw, err
+			return head, err
 		}
 		select {
 		case <-ctx.Done():
-			return protocol.Head{}, nil, context.Cause(ctx)
-		case <-time.After(time.Second):
+			return protocol.Head{}, context.Cause(ctx)
+		case <-time.After(readRetryInterval):
+		}
+	}
+}
+
+// A readable header only wakes the collector. The next iteration checks
+// the settlement parent and verifies the complete task and durable prefix.
+func (s *collectionSource) checkTail(ctx context.Context) error {
+	h := s.missing.Load()
+	if h == 0 {
+		return nil
+	}
+	check, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	_, err := s.installedHead(check, h)
+	if err == nil {
+		return errTailInstalled
+	}
+	if prepared.TemporarilyUnavailable(err) {
+		return nil
+	}
+	return err
+}
+
+// The archive supplies the original durable deadline, including after
+// restart. Notify the watcher before either kind of signed read can block.
+func (s *collectionSource) signed(ctx context.Context, height uint64) ([]byte, error) {
+	if end, ok := ctx.Deadline(); ok && s.missing.Load() != 0 && !end.Equal(s.notified) {
+		select {
+		case s.deadlines <- end:
+			s.notified = end
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	}
+	if err := s.retired[height]; err != nil {
+		return nil, err
+	}
+	if s.capacity != nil && !s.capacity.space() {
+		return nil, errCollectionPaused
+	}
+	_, raw, err := s.read(ctx, height)
+	if errors.Is(err, prepared.ErrHistoryGone) {
+		if s.retired == nil {
+			s.retired = make(map[uint64]error)
+		}
+		s.retired[height] = err
+	}
+	return raw, err
+}
+
+// A damaged alternative may be skipped without waiting for its signatures.
+func (s *collectionSource) optional(ctx context.Context, height uint64) ([]byte, error) {
+	raw, err := s.signed(ctx, height)
+	if errors.Is(err, errCollectionPaused) || prepared.TemporarilyUnavailable(err) || errors.Is(err, prepared.ErrHistoryGone) {
+		return nil, nil
+	}
+	return raw, err
+}
+
+func (s *collectionSource) first(ctx context.Context, height uint64) ([]byte, error) {
+	return s.wait(ctx, height, true)
+}
+
+func (s *collectionSource) next(ctx context.Context, height uint64) ([]byte, error) {
+	return s.wait(ctx, height, false)
+}
+
+func (s *collectionSource) wait(ctx context.Context, height uint64, first bool) ([]byte, error) {
+	for {
+		raw, err := s.signed(ctx, height)
+		switch {
+		case errors.Is(err, errCollectionPaused), errors.Is(err, prepared.ErrObjectNotFound):
+			// Wait for space or a new commit.
+		case errors.Is(err, prepared.ErrHistoryGone) && s.missing.Load() == 0:
+			return nil, err
+		case errors.Is(err, prepared.ErrHistoryGone), prepared.TemporarilyUnavailable(err):
+			// A retired signature can only be replaced by a complete
+			// frozen candidate. Probe its Header within this deadline.
+			if err := s.checkTail(ctx); err != nil {
+				return nil, err
+			}
+		default:
+			return raw, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(readRetryInterval):
+		}
+		// An idle read reserves no slot. A rollback can withdraw Published
+		// credit while we wait. Existing collections and repairs keep going.
+		if first && !s.capacity.hasSlot() {
+			return nil, errCollectionPaused
 		}
 	}
 }
@@ -141,17 +257,37 @@ type Capacity struct {
 	live              *prepared.Live
 }
 
-// An outstanding deadline belongs only to the original collection. After
-// reparenting, resumeCollection may start a different Batch.
-func (c *Capacity) canCollect(head, parent protocol.Head, deadline time.Time) bool {
-	if !deadline.IsZero() && parent == head {
-		return true
+var errCollectionPaused = errors.New("collection paused")
+
+// A pending HTTP response reserves no capacity. A new Batch can wait
+// outside the writer lock. For an active Batch, wait only for disk space
+// and keep the fetched record out of the encoder until it is admitted.
+func (c *Capacity) beforeRecord(ctx context.Context, first bool) error {
+	if c == nil {
+		return context.Cause(ctx)
 	}
-	return c.canStart()
+	if first {
+		if !c.canStart() {
+			return errCollectionPaused
+		}
+		return context.Cause(ctx)
+	}
+	for !c.space() {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(readRetryInterval):
+		}
+	}
+	return context.Cause(ctx)
 }
 
 func (c *Capacity) canStart() bool {
-	return c.space() && (c.MaxPendingBatches == 0 || c.live.Pending() < c.MaxPendingBatches)
+	return c.space() && c.hasSlot()
+}
+
+func (c *Capacity) hasSlot() bool {
+	return c == nil || c.MaxPendingBatches == 0 || c.live.Pending() < c.MaxPendingBatches
 }
 
 func (c *Capacity) space() bool {
@@ -185,7 +321,7 @@ func RunWorkers(parent context.Context, dir, source, node, route, addr, proverTo
 	if err != nil {
 		return err
 	}
-	src := commitSource{capacity: &limits, url: node, schedule: img.Schedule}
+	src := newLiveSource(node, img.Schedule, &limits)
 	a, err := da.OpenArchive(dir, false)
 	if err != nil {
 		return err
@@ -294,6 +430,9 @@ func (b *buildCursor) refresh(ctx context.Context) (err error) {
 		check, cancel := context.WithTimeout(ctx, probeTimeout)
 		defer cancel()
 		v, e := b.installed(check, h)
+		if h > b.head.H && errors.Is(e, prepared.ErrObjectNotFound) {
+			return protocol.Head{}, check.Err()
+		}
 		return v, errors.Join(e, check.Err())
 	}
 	var refs []prepared.Ref
@@ -347,7 +486,7 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 		return settlementRoute(check, route, img, a, s.installed(check))
 	}}
 	for ctx.Err() == nil {
-		deadline, parent, err := a.SealExpiredCollection(ctx, s.schedule)
+		deadline, _, err := a.SealExpiredCollection(ctx, s.schedule)
 		if err == nil {
 			var ready bool
 			ready, err = probeCollection(ctx, deadline, b.refresh)
@@ -356,14 +495,6 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 			}
 		}
 		if err == nil {
-			if !s.capacity.canCollect(b.head, parent, deadline) {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(time.Second):
-					continue
-				}
-			}
 			err = collectWhileCurrent(ctx, a, s, duration, b.head, b.start.Target, b.accepted, b.probe)
 		}
 		if errors.Is(err, syscall.ENOSPC) {
@@ -411,59 +542,94 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	collecting, stop := context.WithCancelCause(ctx)
 	changed := errors.New("settlement parent changed")
 	watched := make(chan struct{})
-	poll := time.NewTicker(pollInterval)
-	defer poll.Stop()
-	go watchParent(collecting, stop, watched, changed, target, accepted, routeHead, poll.C)
-	probe := func(ctx context.Context, height uint64) ([]byte, error) {
-		_, raw, err := src.read(ctx, height)
-		if prepared.TemporarilyUnavailable(err) {
-			return nil, nil
+	for height := range src.retired {
+		if height <= head.H {
+			delete(src.retired, height)
 		}
-		return raw, err
 	}
-	policy := da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
-	// An idle read reserves neither disk space nor backlog capacity. Durable records
-	// are read from the Archive, so only the first new input needs admission.
-	paused := errors.New("collection paused")
-	load := func(ctx context.Context, height uint64) ([]byte, error) {
-		raw, err := src.next(ctx, height)
-		if err == nil && height == head.H+1 && src.capacity != nil && !src.capacity.canStart() {
-			return nil, paused
+	source := src.collection()
+	current := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
+		next, parent, err := routeHead(ctx)
+		if err == nil && next == target && parent == accepted {
+			err = source.checkTail(ctx)
 		}
-		return raw, err
+		return next, parent, err
 	}
-	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
+	go watchParent(collecting, stop, watched, changed, target, accepted, current, source.deadlines)
+	policy := da.CollectionPolicy{
+		Through: math.MaxUint64, MaxWait: duration, Compress: true,
+		InstalledHead: source.probe, WatchTail: source.missing.Store,
+		CheckCapacity: src.capacity.beforeRecord, ReadFirst: source.first, ReadInstalled: source.optional,
+	}
+	_, err := a.Collect(collecting, head, target, src.schedule, policy, source.next)
 	stop(nil)
 	<-watched
-	cause := context.Cause(collecting)
-	if errors.Is(cause, changed) || errors.Is(err, paused) {
-		return nil
+	if cause := context.Cause(collecting); !errors.Is(cause, context.Canceled) && (err == nil || errors.Is(err, context.Canceled) || errors.Is(err, cause)) {
+		err = cause
 	}
-	if cause != nil && !errors.Is(cause, context.Canceled) {
-		return cause
+	if errors.Is(err, errCollectionPaused) || errors.Is(err, da.ErrSelectedTailPending) {
+		// Wait outside the archive writer lock and refresh the settlement
+		// cursor before checking for a newly reusable task.
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(readRetryInterval):
+			return nil
+		}
+	}
+	if errors.Is(err, changed) || errors.Is(err, errTailInstalled) {
+		return nil
 	}
 	return err
 }
 
-func watchParent(collecting context.Context, stop context.CancelCauseFunc, watched chan struct{}, changed error, target da.SettlementTarget, accepted protocol.Head, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error), ticks <-chan time.Time) {
+func watchParent(collecting context.Context, stop context.CancelCauseFunc, watched chan struct{}, changed error, target da.SettlementTarget, accepted protocol.Head, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error), deadlines <-chan time.Time) {
 	defer close(watched)
+	nextPoll := time.Now().Add(pollInterval)
+	var deadline time.Time
 	for {
 		select {
 		case <-collecting.Done():
 			return
-		case <-ticks:
-			newTarget, next, e := routeHead(collecting)
-			if prepared.TemporarilyUnavailable(e) {
-				continue
+		case deadline = <-deadlines:
+			// Leave time for reuse without postponing a parent check that
+			// is already due sooner.
+			now := time.Now()
+			if midway := now.Add(deadline.Sub(now) / 2); midway.Before(nextPoll) {
+				nextPoll = midway
 			}
-			if e != nil {
-				stop(e)
+			continue
+		case <-time.After(time.Until(nextPoll)):
+		}
+		// Keep the normal cadence on long collections. Bound retries in the
+		// last window to the same one-second cadence as signed reads.
+		check, cancel := collecting, func() {}
+		delay := pollInterval
+		if !deadline.IsZero() {
+			left := time.Until(deadline)
+			if left <= 0 {
 				return
 			}
-			if newTarget != target || next != accepted {
-				stop(changed)
-				return
-			}
+			check, cancel = context.WithDeadline(collecting, deadline)
+			delay = min(delay, max(readRetryInterval, left/2))
+		}
+		nextPoll = time.Now().Add(delay)
+		newTarget, next, err := routeHead(check)
+		expired := check.Err() != nil
+		cancel()
+		if expired {
+			return
+		}
+		if prepared.TemporarilyUnavailable(err) {
+			continue
+		}
+		if err != nil {
+			stop(err)
+			return
+		}
+		if newTarget != target || next != accepted {
+			stop(changed)
+			return
 		}
 	}
 }

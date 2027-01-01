@@ -227,6 +227,14 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The Codec 1 UPDATE requires an independent History opening.
+	parent := n.Head()
+	if input.BuildContext().PublicationPlan == image.GenesisAnchorRoot() {
+		t.Fatal("test needs a native UPDATE")
+	}
+	if err := n.ApplyAcceptedReplay(t.Context(), &input); err == nil || n.Head() != parent || n.Halted() {
+		t.Fatalf("missing History Witness must leave the installed parent retryable: %v", err)
+	}
 	if err := n.StageHistory(&src); err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +252,32 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	if err := n.ApplyAcceptedReplay(t.Context(), &input); err != nil {
 		t.Fatal(err)
 	}
+	if got, err := storage.ReadArchiveSource(n.cl, 1); err != nil || len(got) == 0 {
+		t.Fatal("missing native UPDATE in disposable replay", err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := OpenNode(destination, image); err == nil {
+		_ = reopened.Close()
+		t.Fatal("bare RecordHash authorized unsigned restart")
+	}
+	// Without a finalized publication, reopen the same UPDATE using
+	// its original authenticated record and verify the retained bytes.
+	destination = t.TempDir()
+	n = installed(t, destination, image)
+	if err := n.StageReplayHistory(&src, &input); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Import(t.Context(), raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.CheckReplayHistory(t.Context(), &src, &input); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.CheckReplayHistory(t.Context(), new(l1source.History), &input); err == nil || n.Halted() {
+		t.Fatal("invalid overlapping History", err)
+	}
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +289,18 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	got, err := storage.ReadArchiveSource(n.cl, 1)
 	want, marshalErr := json.Marshal(&src)
 	if err != nil || marshalErr != nil || !bytes.Equal(got, want) {
-		t.Fatalf("unsigned replay source unavailable after restart: %v", errors.Join(err, marshalErr))
+		t.Fatalf("native replay source unavailable after restart: %v", errors.Join(err, marshalErr))
+	}
+	cold := reopenTestRange(t, n, nil)
+	got, err = storage.ReadArchiveSource(cold.cl, 1)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatal("unsigned UPDATE differs after restart", err)
+	}
+	if err := cold.CheckReplayHistory(t.Context(), &src, &input); err != nil {
+		t.Fatal(err)
+	}
+	if err := cold.Import(t.Context(), raw); err != nil || cold.Head() != n.Head() || cold.Halted() {
+		t.Fatal("duplicate signed UPDATE after restart", err)
 	}
 }
 

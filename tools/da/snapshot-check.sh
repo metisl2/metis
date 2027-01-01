@@ -4,7 +4,9 @@ set -euo pipefail
 work=$(cd "${1:?settlement archive required}" && pwd)
 run=$(mktemp -d "$work/snapshot.XXXXXX")
 node="$run/metis-node"
-go build -o "$node" ./cmd/metis-node
+export GOFLAGS="${GOFLAGS:-} -tags=metis_dev_recovery"
+export METIS_RECOVERY_APPROVAL="$work/recovery-approval.json"
+go build -tags metis_dev_recovery -o "$node" ./cmd/metis-node
 source tools/devnet/standalone.sh
 prepare_standalone_node "$node" "$run/archive" "$work/source" full >/dev/null
 accepted=$(jq -er .acceptedID "$work/first.accepted.json")

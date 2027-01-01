@@ -1,6 +1,8 @@
 package rpc
 
 import (
+	"context"
+
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
 	"github.com/metisl2/metis/protocol"
@@ -33,8 +35,8 @@ type commonHeadResult struct {
 	Height hexutil.Uint64 `json:"height"`
 }
 
-func (a *nativeAPI) GetCommonHead(height *hexutil.Uint64) (*commonHeadResult, error) {
-	node := a.read()
+func (a *nativeAPI) GetCommonHead(ctx context.Context, height *hexutil.Uint64) (*commonHeadResult, error) {
+	node := a.read(ctx)
 	head, err := findHead(node, heightOrLatest(node, height))
 	if err != nil || head == nil {
 		return nil, err

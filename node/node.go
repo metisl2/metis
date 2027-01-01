@@ -50,28 +50,35 @@ type installedState struct {
 }
 
 type installedBackend struct {
-	image        *genesis.Image
-	config       *params.ChainConfig
-	cl           *pebble.Database
-	el           ethdb.Database
-	trie         *triedb.Database
-	stateDB      ethdb.Database
-	code         *elstate.CodeDB
-	db           elstate.Database
-	base         *installedBase
-	historyBase  *installedBase
-	stateDir     string
-	outboxDomain common.Hash
-	settlement   settlementBackend
+	authentication *historyCache
+	offline        bool
+	metrics        *telemetry.Node
+	coordinator    *Coordinator
+	collection     *l1source.Archive
+	image          *genesis.Image
+	config         *params.ChainConfig
+	cl             *pebble.Database
+	el             ethdb.Database
+	trie           *triedb.Database
+	stateDB        ethdb.Database
+	code           *elstate.CodeDB
+	db             elstate.Database
+	base           *installedBase
+	historyBase    *installedBase
+	stateDir       string
+	outboxDomain   common.Hash
+	settlement     settlementBackend
+	recovery       recoveredPrefix // Set only on open or in a private offline generation.
 }
 
 // History binds one published state to the node's history backend.
 type History struct {
-	da daProjection
+	readContext context.Context
+	da          daProjection
 	installedState
 	*installedBackend
 	logIndex         *filtermaps.FilterMaps
-	sourceStatus     SourceStatus
+	publishedSource  sourceState
 	lastAdvance      time.Time
 	settlementSample *SettlementSample
 	halted           bool
@@ -81,6 +88,7 @@ type History struct {
 type installedView = History
 
 type nodeRuntime struct {
+	retiredPrefix       retiredPrefix // Coordinator-owned, reset on every open.
 	historyWrites       func() historyWrites
 	matchedAt           historyWrites // protected by the coordinator
 	metrics             *telemetry.Node
@@ -97,17 +105,24 @@ type nodeRuntime struct {
 // replayCursor advances with the parent. Source observations are local to a
 // branch, including during a trial that never reaches the installation log.
 type replayCursor struct {
-	source         sourceState
-	frozen         execution.NormalContext
-	replayEvidence retainedRange
-	replaySource   *replaySource
-	verified       map[common.Hash]l1source.Anchor
+	source                        sourceState
+	frozen                        execution.NormalContext
+	finalityRange, signatureRange retainedRange
+	replaySource                  *replaySource
+	verified                      map[common.Hash]l1source.Anchor
 }
 
 // workingState can execute and read history, but cannot commit, retain keys,
 // compact history or prepare a state rotation. The archive check can still
 // retain evidence of an authenticated conflict.
 type workingState struct {
+	ctx                     context.Context
+	history                 *History
+	checkObservation        func(l1source.Anchor, l1source.Anchor, *l1source.History, error) error
+	verifyInstalledFinality func(*finalizedRangeEvidence) (bool, error)
+	historyBase             *installedBase
+	restoring               *recoveredPrefix
+	tentative               sourceTrail
 	*installedState
 	*replayCursor
 	image      *genesis.Image
@@ -125,8 +140,8 @@ type workingState struct {
 }
 
 func (n *History) working(state *installedState, cursor *replayCursor) *workingState {
-	return &workingState{
-		installedState: state, replayCursor: cursor, image: n.image, config: n.config,
+	return &workingState{ctx: n.context(), history: n,
+		verifyInstalledFinality: n.verifyInstalledFinality, historyBase: n.historyBase, installedState: state, replayCursor: cursor, image: n.image, config: n.config,
 		cl: n.cl, el: n.el, candidates: execution.CollectFrom(n.db, n.code), publicKey: n.PublicKey, halted: n.halted,
 	}
 }
@@ -141,6 +156,7 @@ type installer struct {
 
 func (n *installer) working() *workingState {
 	w := n.installedView.working(&n.installedState, &n.replayCursor)
+	w.checkObservation = n.checkReplayObservation
 	if n.l1Archive != nil {
 		w.l1Archive = n.l1Archive
 	}
@@ -163,6 +179,7 @@ func (n *installer) fork() *workingState {
 // Node alone publishes the committed state and coordinates live duties.
 type Node struct {
 	installer
+	opening          finalitySource
 	runtime          *nodeRuntime
 	l1AnchorMaturity time.Duration
 	observed         *protocol.SignedHeader
@@ -173,7 +190,12 @@ type Node struct {
 
 // Coordinator is owned by the online runtime. Settlement, log indexing and
 // block installation use the same critical section for a live chain.
-type Coordinator struct{ sync.Mutex }
+type Coordinator struct {
+	sync.Mutex
+	// VerifyFinality is fixed before use. A nil verifier uses native L1
+	// authentication and the release's historical program approvals.
+	VerifyFinality FinalityVerifier
+}
 
 // History loads the latest published view without taking the coordinator.
 func (n *Node) History() *History {
@@ -197,7 +219,10 @@ func (n *Node) publishAdvance() error {
 func (n *Node) publishInstalledView() error {
 	var haltErr error
 	if n.runtime != nil {
-		view := History{installedState: n.installedState, installedBackend: n.installedBackend, sourceStatus: n.SourceStatus(), halted: n.halted}
+		// Archive readers can run on the coordinator's embedded History
+		// or the immutable copy. Both need the same published L1 parent.
+		n.publishedSource = n.source
+		view := History{installedState: n.installedState, installedBackend: n.installedBackend, publishedSource: n.publishedSource, halted: n.halted}
 		view.lastAdvance = n.lastAdvance
 		previous := n.runtime.published.Load()
 		if previous != nil {
@@ -323,11 +348,28 @@ func (c *Coordinator) Open(ctx context.Context, dir string, image *genesis.Image
 	return c.openNode(ctx, dir, image, false)
 }
 
+func openInstalledCL(dir string, readOnly bool) (*pebble.Database, error) {
+	cl, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", readOnly)
+	if err != nil {
+		return nil, err
+	}
+	// Offline maintenance can open the installed node without an observer
+	// lock. The installed CL lock excludes a concurrent replay handoff.
+	// Only the replay owner may transfer or discard the staged generation.
+	if _, halted, err := storage.InspectReplay(dir); err != nil || halted {
+		if halted {
+			err = consensus.ErrSafetyHalt
+		}
+		return nil, errors.Join(err, cl.Close())
+	}
+	return cl, nil
+}
+
 func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.Image, readOnlyExecution bool) (*Node, error) {
 	if err := image.VerifyBase(dir); err != nil {
 		return nil, err
 	}
-	cl, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", false)
+	cl, err := openInstalledCL(dir, false)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +404,10 @@ func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.I
 func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
-		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
+		authentication: newHistoryCache(func() uint64 { return cl.Metrics().WAL.BytesIn }), metrics: telemetry.From(ctx),
+		coordinator: c,
+		collection:  l1source.NewArchive(cl, image.SourceAuthority()),
+		cl:          cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
 	}
 	n := &Node{
 		installedBackend: backend,
@@ -405,7 +450,7 @@ func (n *Node) restore(ctx context.Context) error {
 		return err
 	}
 	if has {
-		if err = n.restoreHead(); err != nil {
+		if err = n.restoreHead(ctx); err != nil {
 			return err
 		}
 	}
@@ -539,6 +584,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	defer func() { end(telemetry.Result(retErr)) }()
 	// A verified successor appends to permanent history. Carry the matched
 	// prefix across this commit only if neither store changed beforehand.
+	before := n.cl.Metrics().WAL.BytesIn
 	carryMatches := n.settlement.current.Load() != nil && n.runtime.matchedAt == n.runtime.historyWrites()
 	// A retry may only install the record which owns the outstanding commit.
 	saved, err := storage.PendingRecord(n.cl)
@@ -599,6 +645,7 @@ func (n *Node) importRecord(ctx context.Context, data []byte, r *protocol.Record
 	if err = n.publish(next, plan, &replay, r); err != nil {
 		return err
 	}
+	n.authentication.appended(before)
 	if carryMatches {
 		n.runtime.matchedAt = n.runtime.historyWrites()
 	}
@@ -897,7 +944,12 @@ func (n *History) Export(h uint64) (record, witness []byte, err error) {
 	if h == 0 || h > n.head.H {
 		return nil, nil, errors.New("height outside installed history")
 	}
-	return storage.ReadArchive(n.cl, h)
+	record, err = n.Records().InstalledRecord(h)
+	if err != nil {
+		return nil, nil, err
+	}
+	witness, err = storage.ReadWitness(n.context(), n.cl, h)
+	return record, witness, err
 }
 
 func (n *Node) PreExecuteNormal(ctx context.Context, o *protocol.Open, index uint64, input *protocol.Quote, witnesses ...protocol.KeyRevealSidecar) (*consensus.CandidateTransition, error) {
@@ -913,7 +965,7 @@ func (n *Node) openCandidateState(root common.Hash) (*elstate.StateDB, error) {
 	return db, err
 }
 
-func (n *Node) restoreHead() error {
+func (n *Node) restoreHead(ctx context.Context) error {
 	data, err := n.cl.Get([]byte(storage.CommonHeadKey))
 	if err != nil {
 		return err
@@ -925,7 +977,23 @@ func (n *Node) restoreHead() error {
 	// Eligibility belongs to the parent at OpenTime. The installed state
 	// may already have changed the roster or jailed the last member.
 	eligible := -1
-	if err = n.working().replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
+	// Open commitments against the stored head before allowing unsigned
+	// execution. The replay below independently reconstructs that head.
+	err = n.reopenRecovery(ctx, published)
+	if err != nil {
+		return err
+	}
+	work := n.working()
+	work.restoring = &n.recovery
+	view := n.installedView
+	view.head = published
+	work.verifyInstalledFinality = view.verifyInstalledFinality
+	work.history = &view
+	work.ctx = ctx
+	// The state checkpoint authenticates the execution base. A suffix
+	// dependency still opens its complete range, including rows below
+	// the checkpoint. Other retained inputs are verified on first use.
+	if err = work.replayTo(ctx, published.H, func(r *protocol.ReplayRecord, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
 		}
@@ -953,6 +1021,7 @@ func (n *Node) frozenExecution() execution.NormalContext {
 }
 
 func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
+	n.ctx = ctx
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1051,7 +1120,7 @@ func (v *History) WitnessPrunedThrough() (uint64, error) {
 	return p.Through, err
 }
 
-func (v *History) Records() chainview.Records {
+func (v *History) rawRecords() chainview.Records {
 	var base *protocol.Head
 	if v.historyBase != nil {
 		base = &v.historyBase.Head

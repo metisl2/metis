@@ -24,6 +24,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/execution"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/testarchive"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -768,6 +769,78 @@ func TestKeyRevealFeeAtNormalSnapshot(t *testing.T) {
 	if err := client.CallContext(t.Context(), &admission, "metis_getKeyRevealAdmission", applicant); err != nil ||
 		admission.Head != head || !admission.CreationAuthorized || admission.PendingCreationSequence != 0 {
 		t.Fatalf("wrong unused creation authorization at snapshot: %+v, %v", admission, err)
+	}
+}
+
+// The checkpoint contains the published H1 source. Reconstructing the
+// proof prefix additionally authenticates the unpublished H2 observation.
+func TestSnapshotCandidateConflict(t *testing.T) {
+	dir := t.TempDir()
+	testarchive.Extract(t, "../internal/noderun/testdata/settlement-conflict.tar.gz", dir)
+	img := testgenesis.ApprovedFrom(t, filepath.Join(dir, "source"))
+	history := filepath.Join(dir, "history")
+	src := installed(t, t.TempDir(), img)
+	defer func() { _ = src.Close() }()
+	ctx := t.Context()
+	if err := src.ReplayDirectory(ctx, history, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	h2, err := src.Records().InstalledReplay(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := chainsnapshot.Base{Header: h2.Header}
+	if err := snap.CaptureNative(*src.native); err != nil {
+		t.Fatal(err)
+	}
+	if err := collectSnapshotSources(&snap, src.History(), 2); err != nil {
+		t.Fatal(err)
+	}
+	dst := installed(t, t.TempDir(), img)
+	defer func() { _ = dst.Close() }()
+	if err := dst.ReplayDirectory(ctx, history, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkpointHead := src.Head()
+	base, err := dst.authenticateSnapshot(&snap, chainsnapshot.Trust{}, checkpoint.VerifiedAccepted{StateAnchor: checkpointHead.Anchor(protocol.OutboxCheckpoint{})}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst.useBase(base)
+	dst.historyBase = base
+	if err := src.ReplayDirectory(ctx, history, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	verifier, proof, load := installedTestRange(t, src, 1, 3)
+	prefix := dst.GenesisArchiveCursor()
+	for h := uint64(1); h <= 2; h++ {
+		input, err := load(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix, _, err = dst.AdvanceProvenArchiveCursor(ctx, prefix, &input.Record, storage.ReplayBundle{Source: input.Source, Witness: input.Witness})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrong := prefix
+	wrong.Head.ConsensusRoot[0] ^= 1
+	if _, err := dst.ResumeAfterSnapshot(wrong, dst.CurrentArchiveCursor()); err == nil || dst.Halted() {
+		t.Fatal("accepted a reconstructed checkpoint with a different CL root")
+	}
+	conflict, err := os.ReadFile(filepath.Join(history, "2.conflict.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = dst.InstallSignatureRange(ctx, verifier, &proof, func(h uint64) (EvidenceHeight, error) {
+		in, err := load(h)
+		if h == 3 {
+			in.Source = conflict
+		}
+		return in, err
+	})
+	if !errors.Is(err, consensus.ErrSafetyHalt) || !dst.Halted() || dst.Head() != checkpointHead {
+		t.Fatal("lost the H2 observation crossing a snapshot", dst.Head().H, err)
 	}
 }
 

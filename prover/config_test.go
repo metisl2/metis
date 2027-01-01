@@ -1,12 +1,15 @@
 package prover
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/l1source"
+	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -126,4 +129,94 @@ func TestProofInputs(t *testing.T) {
 	if _, err := f.Hash(1, da.DevelopmentCodecVersion); err == nil {
 		t.Fatal("missing approved program")
 	}
+}
+
+func TestRecoveryUsesApprovedHistoricalProgram(t *testing.T) {
+	f := proofFixture(t)
+	keys := map[TaskKind]ProgramRoute{}
+	for _, kind := range []TaskKind{DataAvailability, State, PublicSignatureRange, History} {
+		keys[kind] = ProgramRoute{ProgramID: common.Hash{byte(kind)}, VerifyingKeyID: common.Hash{byte(kind) + 10}, FormatID: common.Hash{byte(kind) + 20}}
+	}
+	p := ApprovedProgram{
+		ProofConfig: f.ProofConfig, Children: keys,
+		Aggregation: ProgramRoute{f.SettlementProgram.AggregationProgramID, f.SettlementProgram.VerificationKeyCommitment, f.SettlementProgram.BackendJournalSchema},
+	}
+	settlement := checkpoint.AcceptedRoute{Network: f.Network, Instance: common.Hash{3}}
+	registry := checkpoint.RegistryRoute{Registry: f.History, HistoryInstance: f.HistoryInstance}
+	rules := checkpoint.ApprovedRules(l1source.Authority{Genesis: f.GenesisHash, Preset: l1source.Minimal})
+	upgraded := p
+	upgraded.HistoryVersion = f.HistoryUpgrade.HistoryVersion
+	rules.Versions[upgraded.HistoryVersion] = l1source.Mainnet
+	current, old := f.HistoryUpgrade.Prefixes[0].ProofConfigHash, f.Prefixes[0].ProofConfigHash
+	route := SettlementRoute{Network: f.Network, Settlement: settlement.Instance, HistoryInstance: f.HistoryInstance, Registry: f.History, Rules: rules, Programs: map[common.Hash]ApprovedProgram{old: p, current: upgraded}}
+	permits := func(r SettlementRoute, hash common.Hash) bool {
+		return r.ApprovesHistoricalProgram(settlement, registry, rules, hash, f.InitialProtocolVersion, da.DevelopmentCodecVersion)
+	}
+	if p.Enabled || !permits(route, old) || !permits(route, current) {
+		t.Fatal("disabled historical releases must retain approved semantics")
+	}
+	for _, tc := range []struct {
+		name    string
+		hash    common.Hash
+		version protocol.ProtocolVersion
+		codec   protocol.DACodecVersion
+	}{
+		{"unknown program", common.Hash{1}, f.InitialProtocolVersion, da.DevelopmentCodecVersion},
+		{"wrong protocol", old, 2, da.DevelopmentCodecVersion},
+		{"wrong codec", old, f.InitialProtocolVersion, 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if route.ApprovesHistoricalProgram(settlement, registry, rules, tc.hash, tc.version, tc.codec) {
+				t.Fatal("unapproved profile authorized History substitution")
+			}
+		})
+	}
+	for name, change := range map[string]func(*ApprovedProgram){
+		"wrong History":     func(x *ApprovedProgram) { x.HistoryVersion = upgraded.HistoryVersion },
+		"aggregate":         func(x *ApprovedProgram) { x.Aggregation.ProgramID[0]++ },
+		"key":               func(x *ApprovedProgram) { x.SettlementProgram.VerificationKeyCommitment[0]++ },
+		"child set":         func(x *ApprovedProgram) { x.SettlementProgram.ChildProgramsCommitment[0]++ },
+		"missing State":     func(x *ApprovedProgram) { delete(x.Children, State) },
+		"missing History":   func(x *ApprovedProgram) { delete(x.Children, History) },
+		"missing DA":        func(x *ApprovedProgram) { delete(x.Children, DataAvailability) },
+		"missing Signature": func(x *ApprovedProgram) { delete(x.Children, PublicSignatureRange) },
+		"incomplete DA key": func(x *ApprovedProgram) {
+			d := x.Children[DataAvailability]
+			d.VerifyingKeyID = common.Hash{}
+			x.Children[DataAvailability] = d
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := p
+			candidate.Children = maps.Clone(p.Children)
+			change(&candidate)
+			modified := route
+			modified.Programs = maps.Clone(route.Programs)
+			modified.Programs[old] = candidate
+			if permits(modified, old) || !permits(modified, current) {
+				t.Fatal("historical approval escaped route pin")
+			}
+		})
+	}
+	for name, change := range map[string]func(*SettlementRoute){
+		"registry instance":   func(r *SettlementRoute) { r.HistoryInstance[0]++ },
+		"settlement instance": func(r *SettlementRoute) { r.Settlement[0]++ },
+		"network":             func(r *SettlementRoute) { r.Network[0]++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			modified := route
+			change(&modified)
+			if permits(modified, old) {
+				t.Fatal("approval crossed deployment boundary")
+			}
+		})
+	}
+	t.Run("removed release", func(t *testing.T) {
+		modified := route
+		modified.Programs = maps.Clone(route.Programs)
+		delete(modified.Programs, old)
+		if permits(modified, old) || !permits(modified, current) {
+			t.Fatal("removed release still authorizes recovery")
+		}
+	})
 }

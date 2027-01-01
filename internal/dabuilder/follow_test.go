@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,14 +16,17 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/metisl2/metis/chainview"
+	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -182,6 +186,14 @@ func TestBuilderDisplacedPrefix(t *testing.T) {
 	}
 }
 
+type committedTransport struct{ http.Handler }
+
+func (h committedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
 func TestFollowTemporaryOutage(t *testing.T) {
 	t.Chdir("../..")
 	var calls atomic.Int64
@@ -193,7 +205,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{})
 	}))
 	defer server.Close()
-	if _, err := (commitSource{url: server.URL}).next(t.Context(), 0); err != nil || calls.Load() != 2 {
+	if _, err := (commitSource{url: server.URL}).collection().next(t.Context(), 0); err != nil || calls.Load() != 2 {
 		t.Fatal("temporary source lost", err, calls.Load())
 	}
 	raw, err := os.ReadFile("spec/testvectors/normal.ssz")
@@ -210,7 +222,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.header.rlp")
+	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.header.rlp", "2.ssz", "3.witness.rlp")
 	headerBytes, err := os.ReadFile(filepath.Join(dir, "1.header.rlp"))
 	if err != nil {
 		t.Fatal(err)
@@ -231,6 +243,10 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	}
 
 	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/committed/0" {
+			_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{rec.Open.Parent})
+			return
+		}
 		if r.URL.Path != "/committed/1" {
 			w.WriteHeader(503)
 			return
@@ -264,9 +280,27 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	src := commitSource{url: source.URL, schedule: schedule}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
 	parent, target := rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}
+	pairRecord := func(_ context.Context, h uint64) ([]byte, error) {
+		if h == 1 {
+			return raw, nil
+		}
+		return os.ReadFile(filepath.Join(dir, "2.ssz"))
+	}
+	frozenPair := func(t *testing.T, path string) (*da.Archive, da.Prepared) {
+		t.Helper()
+		store, err := da.OpenArchive(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := da.CollectionPolicy{Through: 2, MaxWait: time.Minute}
+		original, err := store.Collect(t.Context(), parent, target, schedule, policy, pairRecord)
+		if err != nil || original.Manifest.EndHeight != 2 {
+			t.Fatal("missing original H1-H2", err)
+		}
+		return store, original
+	}
+
 	t.Run("correct signer keys after restart", func(t *testing.T) {
 		path := t.TempDir()
 		collect := func(want int) error {
@@ -276,6 +310,8 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			}
 			defer func() { _ = store.Close() }()
 			route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return target, parent, nil }
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
 			err = collectWhileCurrent(ctx, store, src, 100*time.Millisecond, parent, target, parent, route)
 			page, readErr := store.List(0)
 			if readErr != nil || len(page.IDs) != want {
@@ -310,14 +346,353 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || len(page.IDs) != 0 {
 		t.Fatal("empty batch published", page, err)
 	}
-	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.next)
+	deadlineCheck, cancel := context.WithTimeout(t.Context(), time.Minute)
+	p, err := a.Collect(deadlineCheck, parent, target, schedule, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.collection().next)
+	cancel()
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
+	}
+
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusGone} {
+		t.Run("source catches up without signatures/"+http.StatusText(status), func(t *testing.T) {
+			ctx := t.Context()
+			var signed, headersAfterGap atomic.Int32
+			headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/committed/0" {
+					_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{parent})
+					return
+				}
+				if r.URL.Query().Get("form") != "header" {
+					signed.Add(1)
+					w.WriteHeader(status)
+					return
+				}
+				if signed.Load() == 0 {
+					http.NotFound(w, r)
+					return
+				}
+				if headersAfterGap.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					ResultHeader    *protocol.ResultHeader
+					ExecutionHeader *types.Header
+				}{head, &rec.Header, &el})
+			}))
+			defer headers.Close()
+			src := commitSource{url: headers.URL, schedule: schedule}
+			start := preparedapi.Start(rec.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, parent))
+			b := buildCursor{archive: a, live: preparedapi.NewLive(a), installed: src.installedHead, schedule: schedule,
+				route: func(context.Context) (preparedapi.Cursor, protocol.Head, error) { return start, parent, nil }}
+			if err := b.refresh(ctx); err != nil || b.head != parent {
+				t.Fatal("source did not start at Genesis", err)
+			}
+			check, cancel := context.WithTimeout(ctx, 2*pollInterval)
+			defer cancel()
+			if err := collectWhileCurrent(check, a, src, time.Minute, parent, target, parent, b.probe); err != nil {
+				t.Fatal("waited for a retired signature after the tail returned", err)
+			}
+			if headersAfterGap.Load() < 2 || status == http.StatusGone && signed.Load() != 1 {
+				t.Fatal("failed to retry just the header after retirement", headersAfterGap.Load(), signed.Load())
+			}
+			if err := b.refresh(ctx); err != nil || b.head != head {
+				t.Fatal("frozen batch not restored after catch-up", err)
+			}
+			page, err := b.live.Selected(ctx, start)
+			if err != nil || len(page.Batches) != 1 || page.Batches[0] != preparedapi.Reference(p) {
+				t.Fatal("changed frozen selection after catch-up", err)
+			}
+		})
+	}
+
+	t.Run("blocked header recheck honors deadline", func(t *testing.T) {
+		ctx := t.Context()
+		store, original := frozenPair(t, t.TempDir())
+		defer func() { _ = store.Close() }()
+		var unavailable, blocked atomic.Bool
+		headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/committed/2" {
+				source.Config.Handler.ServeHTTP(w, r)
+				return
+			}
+			if r.URL.Query().Get("form") != "header" {
+				unavailable.Store(true)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if !unavailable.Load() {
+				http.NotFound(w, r)
+				return
+			}
+			blocked.Store(true)
+			<-r.Context().Done()
+		}))
+		defer headers.Close()
+		other := da.SettlementTarget{Instance: common.Hash{5}}
+		route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return other, parent, nil }
+		check, cancel := context.WithTimeout(ctx, probeTimeout)
+		defer cancel()
+		const duration = time.Second
+		waiting := commitSource{url: headers.URL, schedule: schedule}
+		if err := collectWhileCurrent(check, store, waiting, duration, parent, other, parent, route); err != nil {
+			t.Fatal(err)
+		}
+		var sealed da.Prepared
+		end, err := store.ResumeCovered(ctx, parent, other, schedule, src.installed(ctx), func(p da.Prepared, _ protocol.Head) { sealed = p })
+		if err != nil || !blocked.Load() || end != head || sealed.FinalizationStartedAt.Before(sealed.CollectionStartedAt.Add(duration)) {
+			t.Fatal("blocked recheck did not seal H1 at its original deadline", end.H, blocked.Load(), err)
+		}
+		if old, err := store.Get(original.ID); err != nil || !old.PreparedAt.Equal(original.PreparedAt) {
+			t.Fatal("lost original H1-H2", err)
+		}
+	})
+
+	const blocked = 0 // No response until the Builder cancels the read.
+	for _, tc := range []struct {
+		name       string
+		duration   time.Duration
+		lastWindow time.Duration
+		status     int
+		restart    bool
+		optional   bool
+	}{
+		{"cross-target prefix", time.Minute, 0, http.StatusServiceUnavailable, false, false},
+		{"cross-target prefix after restart", time.Minute, 0, http.StatusServiceUnavailable, true, false},
+		{"short window", 2 * time.Second, 0, http.StatusServiceUnavailable, false, false},
+		{"short window retired", 2 * time.Second, 0, http.StatusGone, true, false},
+		{"short window blocked", 2 * time.Second, 0, blocked, false, false},
+		{"short window blocked after restart", 2 * time.Second, 0, blocked, true, false},
+		{"early catch-up", 8 * time.Second, 0, http.StatusServiceUnavailable, false, false},
+		{"late catch-up", 8 * time.Second, 2 * time.Second, http.StatusServiceUnavailable, false, false},
+		{"late catch-up after restart", 10 * time.Second, 4 * time.Second, http.StatusServiceUnavailable, true, false},
+		{"blocked optional repair after restart", 3 * time.Second, 0, blocked, true, true},
+		{"retired optional repair", time.Minute, 0, http.StatusGone, false, true},
+	} {
+		// Pebble pools flush tasks with channels across databases. A task
+		// created on a synctest clock can be reused by a real-time writer
+		// after restart. Keep the disk-backed deadline checks on one clock.
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := t.TempDir()
+			store, original := frozenPair(t, path)
+			defer func() { _ = store.Close() }()
+			reopen := func() {
+				t.Helper()
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := da.OpenArchive(path, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store = reopened
+			}
+			if tc.optional {
+				// Damage only the shorter H1 Batch. Its tail is installed,
+				// while the intact H1-H2 alternative still awaits H2.
+				short, err := store.Collect(ctx, parent, da.SettlementTarget{Instance: common.Hash{6}}, schedule,
+					da.CollectionPolicy{Through: 1, MaxWait: time.Minute}, pairRecord)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err := pebble.New(path, 16, 16, "", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blob := binary.BigEndian.AppendUint32(append([]byte{'b'}, short.ID[:]...), 0)
+				if err := errors.Join(db.Delete(blob), db.Close()); err != nil {
+					t.Fatal(err)
+				}
+				store, err = da.OpenArchive(path, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			signatures, err := store.PreparedInput(original.ID, 2, da.SignatureInput)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The H3 Witness supplies the independently recorded H2 Head and EL header.
+			raw, err := os.ReadFile(filepath.Join(dir, "3.witness.rlp"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var w3 consensus.Witness
+			if err := rlp.DecodeBytes(raw, &w3); err != nil {
+				t.Fatal(err)
+			}
+			raw, err = os.ReadFile(filepath.Join(dir, "2.ssz"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := protocol.DecodeRecord(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var signedReads, missing, caughtUp atomic.Int32
+			var paused, waitForRead atomic.Bool
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				header := r.URL.Query().Get("form") == "header"
+				repair := tc.optional && r.URL.Path == "/committed/1" && !header
+				if r.URL.Path != "/committed/2" && !repair {
+					source.Config.Handler.ServeHTTP(w, r)
+					return
+				}
+				if !header {
+					if tc.optional && r.URL.Path != "/committed/1" {
+						t.Error("requested another signature after optional repair", r.URL.Path)
+					}
+					// Wait for a background 404 and a signed poll inside
+					// the last window of the persisted H1 deadline.
+					if tc.lastWindow > 0 {
+						end, ok := r.Context().Deadline()
+						if !ok || missing.Load() < 2 || time.Until(end) > tc.lastWindow {
+							http.NotFound(w, r)
+							return
+						}
+					}
+					signedReads.Add(1)
+					if tc.status == blocked {
+						<-r.Context().Done()
+						return
+					}
+					w.WriteHeader(tc.status)
+					return
+				}
+				if signedReads.Load() == 0 || paused.Load() || waitForRead.Swap(false) {
+					missing.Add(1)
+					http.NotFound(w, r)
+					return
+				}
+				caughtUp.Add(1)
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					ResultHeader    *protocol.ResultHeader
+					ExecutionHeader *types.Header
+				}{w3.Parent, &second.Header, w3.EL.Headers[0]})
+			})
+			var url string
+			if tc.lastWindow > 0 {
+				prior := http.DefaultClient
+				http.DefaultClient = &http.Client{Transport: committedTransport{handler}}
+				defer func() { http.DefaultClient = prior }()
+				url = "http://committed.test"
+			} else {
+				headers := httptest.NewServer(handler)
+				defer headers.Close()
+				url = headers.URL
+			}
+			src := newLiveSource(url, schedule, nil)
+			other := da.SettlementTarget{Instance: common.Hash{5}}
+			duration := tc.duration
+			var saved, checked time.Time
+			if tc.status == blocked && tc.restart {
+				// Interrupt immediately after H1 is durable. The next process
+				// requests an hour, but must still probe inside the original 2s.
+				policy := da.CollectionPolicy{Through: 2, MaxWait: duration}
+				_, err := store.Collect(ctx, parent, other, schedule, policy, func(ctx context.Context, h uint64) ([]byte, error) {
+					if h == 2 {
+						return nil, context.Canceled
+					}
+					return pairRecord(ctx, h)
+				})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal("interrupt H1 prefix", err)
+				}
+				saved, _, err = store.SealExpiredCollection(ctx, schedule)
+				if err != nil || saved.IsZero() {
+					t.Fatal("missing durable deadline", err)
+				}
+				reopen()
+				duration = time.Hour
+			}
+			route := func(ctx context.Context) (da.SettlementTarget, protocol.Head, error) {
+				checked, _ = ctx.Deadline()
+				return other, parent, nil
+			}
+			check, cancel := context.WithTimeout(ctx, tc.duration+probeTimeout)
+			defer cancel()
+			if tc.optional && tc.status == http.StatusGone {
+				// With a full queue, Collect yields to the outer loop before
+				// next can wait on H2. Only the Header may be polled again.
+				live := preparedapi.NewLive(store)
+				start := preparedapi.Start(rec.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, parent))
+				ref := preparedapi.Reference(original)
+				if err := live.Extend(start, []preparedapi.Ref{ref}, time.Now().Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				src.capacity = &Capacity{MaxPendingBatches: 1, live: live, dir: path}
+				paused.Store(true)
+				for range 2 {
+					prev := missing.Load()
+					if err := collectWhileCurrent(check, store, src, duration, parent, other, parent, route); err != nil {
+						t.Fatal(err)
+					}
+					if !live.Health().BacklogPaused || missing.Load() <= prev || signedReads.Load() != 1 {
+						t.Fatalf("paused collection probed H2 %d times and requested retired H1 %d times", missing.Load(), signedReads.Load())
+					}
+				}
+				start.Version, _ = live.Resume(start)
+				start.After = ref.End
+				live.Progress(start)
+				// Keep the first probe after admission at 404 too. The
+				// ordinary read must honor the optional repair's 410.
+				waitForRead.Store(true)
+				paused.Store(false)
+			}
+			if err := collectWhileCurrent(check, store, src, duration, parent, other, parent, route); err != nil {
+				t.Fatal(err)
+			}
+			deadline, base, err := store.SealExpiredCollection(ctx, schedule)
+			if err != nil || missing.Load() == 0 || signedReads.Load() != 1 || caughtUp.Load() == 0 {
+				t.Fatalf("H2 probes before/after catch-up %d/%d, signed requests %d: %v", missing.Load(), caughtUp.Load(), signedReads.Load(), err)
+			}
+			if tc.optional && tc.status == http.StatusGone {
+				if !deadline.IsZero() {
+					t.Fatal("retired H1 started a new deadline")
+				}
+			} else if deadline.IsZero() || base != parent {
+				t.Fatal("sealed or displaced the durable H1 prefix before reuse", deadline, base)
+			}
+			if tc.status == blocked && (!checked.Equal(deadline) || !saved.IsZero() && !saved.Equal(deadline)) {
+				t.Fatal("parent probe did not use the durable deadline", saved, checked, deadline)
+			}
+			if tc.restart {
+				reopen()
+			}
+			before := signedReads.Load()
+			resume, stop := context.WithTimeout(ctx, probeTimeout)
+			defer stop()
+			err = collectWhileCurrent(resume, store, src, time.Hour, parent, other, parent, route)
+			if err != nil || signedReads.Load() != before {
+				t.Fatalf("retried unavailable H2 signatures %d times: %v", signedReads.Load()-before, err)
+			}
+			if deadline, _, err := store.SealExpiredCollection(ctx, schedule); err != nil || !deadline.IsZero() {
+				t.Fatal("prefix remained active after selection", err)
+			}
+			for _, owner := range []da.SettlementTarget{target, other} {
+				var reused da.Prepared
+				end, err := store.ResumeCovered(ctx, parent, owner, schedule, src.installed(ctx), func(p da.Prepared, _ protocol.Head) { reused = p })
+				if err != nil || end != w3.Parent || reused.ID != original.ID || !reused.PreparedAt.Equal(original.PreparedAt) {
+					t.Fatal("lost frozen H1-H2 selection", owner, end, err)
+				}
+			}
+			if got, err := store.PreparedInput(original.ID, 2, da.SignatureInput); err != nil || !bytes.Equal(got, signatures) {
+				t.Fatal("lost frozen H2 signatures", err)
+			}
+		})
 	}
 
 	for i, name := range []string{"wrong execution number", "wrong execution root", "missing execution header", "substituted execution header"} {
 		t.Run(name, func(t *testing.T) {
 			contradiction.Store(int32(i + 1))
+			ctx, cancel := context.WithTimeout(t.Context(), probeTimeout)
+			defer cancel()
 			if _, _, err := src.read(ctx, 1); err == nil || preparedapi.TemporarilyUnavailable(err) != (i == 2) {
 				t.Fatal("unexpected committed source error", err)
 			}
@@ -382,36 +757,75 @@ func TestRoutePollingRecoversAtOriginalParent(t *testing.T) {
 	target, accepted := da.SettlementTarget{Instance: common.Hash{1}}, protocol.Head{H: 3}
 	changed := errors.New("changed")
 	for _, fatal := range []bool{false, true} {
-		ctx, stop := context.WithCancelCause(t.Context())
-		watched, ticks := make(chan struct{}), make(chan time.Time, 3)
-		for range 3 {
-			ticks <- time.Time{}
-		}
-		attempt := 0
-		bad := errors.New("invalid route identity")
-		go watchParent(ctx, stop, watched, changed, target, accepted, func(context.Context) (da.SettlementTarget, protocol.Head, error) {
-			attempt++
-			switch attempt {
-			case 1:
-				return da.SettlementTarget{}, protocol.Head{}, rpc.HTTPError{StatusCode: http.StatusServiceUnavailable}
-			case 2:
-				return target, accepted, nil
-			default:
-				if fatal {
-					return da.SettlementTarget{}, protocol.Head{}, bad
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancelCause(t.Context())
+			watched := make(chan struct{})
+			attempt := 0
+			bad := errors.New("invalid route identity")
+			go watchParent(ctx, stop, watched, changed, target, accepted, func(context.Context) (da.SettlementTarget, protocol.Head, error) {
+				attempt++
+				switch attempt {
+				case 1:
+					return da.SettlementTarget{}, protocol.Head{}, rpc.HTTPError{StatusCode: http.StatusServiceUnavailable}
+				case 2:
+					return target, accepted, nil
+				default:
+					if fatal {
+						return da.SettlementTarget{}, protocol.Head{}, bad
+					}
+					return target, protocol.Head{H: 4}, nil
 				}
-				return target, protocol.Head{H: 4}, nil
+			}, nil)
+			<-watched
+			expected := changed
+			if fatal {
+				expected = bad
 			}
-		}, ticks)
-		<-watched
-		expected := changed
-		if fatal {
-			expected = bad
-		}
-		if !errors.Is(context.Cause(ctx), expected) || attempt != 3 {
-			t.Fatal(context.Cause(ctx), attempt)
-		}
-		stop(nil)
+			if !errors.Is(context.Cause(ctx), expected) || attempt != 3 {
+				t.Fatal(context.Cause(ctx), attempt)
+			}
+			stop(nil)
+		})
+	}
+}
+
+func TestParentChangeBeforeSeal(t *testing.T) {
+	for _, duration := range []time.Duration{8 * time.Second, time.Minute} {
+		t.Run(duration.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancelCause(t.Context())
+				defer stop(nil)
+				start := time.Now()
+				// Admit the first record just before a regular parent check.
+				// The deadline must never postpone an already scheduled check.
+				admission := pollInterval - time.Second
+				end := start.Add(admission + duration)
+				deadlines := make(chan time.Time, 1)
+				watched := make(chan struct{})
+				changed := errors.New("changed")
+				target, parent := da.SettlementTarget{Instance: common.Hash{1}}, protocol.Head{H: 3}
+				var polls int
+				go watchParent(ctx, stop, watched, changed, target, parent, func(check context.Context) (da.SettlementTarget, protocol.Head, error) {
+					polls++
+					if polls == 1 && time.Since(start) > pollInterval {
+						t.Error("first admission delayed the parent check", time.Since(start))
+					}
+					if deadline, ok := check.Deadline(); !ok || !deadline.Equal(end) {
+						t.Error("probe outside the collection deadline")
+					}
+					if time.Until(end) <= 2*time.Second {
+						return target, protocol.Head{H: 4}, nil
+					}
+					return target, parent, nil
+				}, deadlines)
+				<-time.After(admission)
+				deadlines <- end
+				<-watched
+				if !errors.Is(context.Cause(ctx), changed) || polls < 2 || time.Until(end) <= 0 {
+					t.Fatalf("missed late parent change after %d probes: %v", polls, context.Cause(ctx))
+				}
+			})
+		})
 	}
 }
 
@@ -617,7 +1031,7 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.ssz", "2.ssz", "1.header.rlp")
+	testarchive.Extract(t, "spec/testvectors/normal-history.tar.gz", dir, "1.ssz", "2.ssz", "1.header.rlp", "3.witness.rlp")
 	raw1, e := os.ReadFile(filepath.Join(dir, "1.ssz"))
 	check(t, e)
 	raw2, e := os.ReadFile(filepath.Join(dir, "2.ssz"))
@@ -630,22 +1044,19 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	check(t, e)
 	r2, e := protocol.DecodeRecord(raw2)
 	check(t, e)
-	// The vector only ships the H1 execution header. Supply a synthetic
-	// successor for the H2 admin response.
-	el.ParentHash = el.Hash()
-	el.Number.SetUint64(2)
-	r2.Header.ExecutionHash = el.Hash()
-	raw2, e = protocol.MarshalSSZ(r2)
-	check(t, e)
-	root, e := protocol.HashTreeRoot(&r2.Header)
-	check(t, e)
-	h2 := protocol.Head{H: 2, E: el.Number.Uint64(), Time: r2.Header.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: r2.Header.ConsensusRoot, ExecutionHash: el.Hash(), ExecutionRoot: el.Root}
+	// The next Witness independently records both H2 heads.
+	witness, err := os.ReadFile(filepath.Join(dir, "3.witness.rlp"))
+	check(t, err)
+	var third consensus.Witness
+	check(t, rlp.DecodeBytes(witness, &third))
+	el = *third.EL.Headers[0]
+	h2 := third.Parent
 	heads := []protocol.Head{r1.Open.Parent, r2.Open.Parent, h2}
 	a, e := da.OpenArchive(t.TempDir(), false)
 	check(t, e)
 	defer func() { _ = a.Close() }()
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
+	// The first batch may initialize KZG. Time each admission scenario separately.
+	ctx := t.Context()
 	live := preparedapi.NewLive(a)
 	target := da.SettlementTarget{Instance: common.Hash{4}}
 	start := preparedapi.Start(r1.Open.NetworkInstanceID, target, preparedapi.Project(common.Hash{}, heads[0]))
@@ -655,11 +1066,76 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 	check(t, b.refresh(ctx))
 	page, e := live.Selected(ctx, start)
 	check(t, e)
+	t.Run("full backlog permits reuse but no new signed read", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
+		var signed atomic.Int32
+		var firstEL types.Header
+		check(t, rlp.DecodeBytes(elRaw, &firstEL))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/committed/1" && r.URL.Query().Get("form") == "header" {
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					ResultHeader    *protocol.ResultHeader
+					ExecutionHeader *types.Header
+				}{heads[1], &r1.Header, &firstEL})
+				return
+			}
+			signed.Add(1)
+			w.WriteHeader(http.StatusGone)
+		}))
+		defer srv.Close()
+		limits := &Capacity{MaxPendingBatches: 1, live: live, dir: t.TempDir()}
+		if live.Pending() != 1 {
+			t.Fatal("expected full backlog")
+		}
+		src := commitSource{capacity: limits, url: srv.URL, schedule: v1Schedule}
+		next := da.SettlementTarget{Instance: common.Hash{7}}
+		probe := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return next, heads[0], nil }
+		for _, parent := range heads[:2] {
+			check(t, collectWhileCurrent(ctx, a, src, time.Minute, parent, next, heads[0], probe))
+		}
+		covered, e := a.CoveredHead(heads[0], next, v1Schedule, func(h uint64) (protocol.Head, error) { return heads[h], nil })
+		if e != nil || covered != heads[1] || signed.Load() != 0 || !live.Health().BacklogPaused {
+			t.Fatalf("covered H%d, signed reads %d, health %+v: %v", covered.H, signed.Load(), live.Health(), e)
+		}
+	})
+	for _, status := range []int{http.StatusNotFound, http.StatusServiceUnavailable} {
+		t.Run("first retry/"+http.StatusText(status), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			live.Progress(page.Cursor)
+			limits := &Capacity{MaxPendingBatches: 1, live: live, dir: t.TempDir()}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) > 1 {
+					http.Error(w, "unexpected read at capacity", http.StatusInternalServerError)
+					return
+				}
+				// A branch change withdraws Published credit before the first
+				// successful read. No slot has been reserved for this retry.
+				live.Progress(preparedapi.Cursor{})
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			src := newLiveSource(srv.URL, v1Schedule, limits)
+			err := collectWhileCurrent(ctx, a, src, time.Minute, b.head, b.start.Target, b.accepted, b.probe)
+			if err != nil || calls.Load() != 1 || !live.Health().BacklogPaused {
+				t.Fatal("retried first record at capacity", calls.Load(), live.Health(), err)
+			}
+			deadline, _, err := a.SealExpiredCollection(ctx, v1Schedule)
+			if err != nil || !deadline.IsZero() {
+				t.Fatal("started collection during pause", deadline, err)
+			}
+		})
+	}
 	for _, reason := range []string{"backlog", "disk"} {
 		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
 			live.Progress(page.Cursor)
 			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
-			if !limits.canCollect(b.head, protocol.Head{}, time.Time{}) {
+			if !limits.canStart() {
 				t.Fatal("expected room for H2")
 			}
 			if live.Pending() != 0 {
@@ -698,6 +1174,66 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 			}
 		})
 	}
+	for _, reason := range []string{"backlog", "disk", "unavailable"} {
+		t.Run("second record/"+reason, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			archive, err := da.OpenArchive(t.TempDir(), false)
+			check(t, err)
+			defer func() { _ = archive.Close() }()
+			live.Progress(page.Cursor)
+			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
+			readSecond := false
+			var firstEL types.Header
+			check(t, rlp.DecodeBytes(elRaw, &firstEL))
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var h int
+				switch r.URL.Path {
+				case "/committed/1":
+					h = 1
+				case "/committed/2":
+					h = 2
+					readSecond = true
+					switch reason {
+					case "backlog":
+						live.Progress(preparedapi.Cursor{})
+					case "disk":
+						limits.MinFreeBytes = ^uint64(0)
+					case "unavailable":
+						check(t, os.Remove(limits.dir))
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(struct {
+					Head            protocol.Head
+					Record          []byte
+					ExecutionHeader *types.Header
+				}{heads[h], [][]byte{nil, raw1, raw2}[h], []*types.Header{nil, &firstEL, &el}[h]})
+			})
+			prior := http.DefaultClient
+			http.DefaultClient = &http.Client{Transport: committedTransport{handler}}
+			defer func() { http.DefaultClient = prior }()
+			src := commitSource{capacity: limits, url: "http://committed.test", schedule: v1Schedule}
+			const duration = time.Second
+			check(t, collectWhileCurrent(ctx, archive, src, duration, heads[0], target, heads[0], b.probe))
+			list, err := archive.List(0)
+			check(t, err)
+			if !readSecond || len(list.IDs) != 1 {
+				t.Fatal("did not read H2 and seal exactly one batch", readSecond, list)
+			}
+			p, err := archive.Get(list.IDs[0])
+			check(t, err)
+			want := uint64(1)
+			if reason == "backlog" {
+				want = 2
+			}
+			if p.Manifest.EndHeight != want || limits.paused != (reason != "backlog") || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(duration)) {
+				t.Fatalf("sealed H%d, want H%d at the original deadline, disk paused=%t", p.Manifest.EndHeight, want, limits.paused)
+			}
+		})
+	}
 }
 
 func TestCapacityAndGenesis(t *testing.T) {
@@ -722,8 +1258,7 @@ func TestCapacityAndGenesis(t *testing.T) {
 		t.Fatal(e)
 	}
 	c.dir = t.TempDir()
-	head := protocol.Head{H: 50}
-	if c.canCollect(head, protocol.Head{H: 20}, time.Now().Add(time.Minute)) || !c.canCollect(head, head, time.Now().Add(time.Minute)) || c.canCollect(head, protocol.Head{}, time.Time{}) {
+	if c.canStart() {
 		t.Fatal("only the original active collection may finish at capacity")
 	}
 	if !live.Health().BacklogPaused || live.Health().Ready {
@@ -732,7 +1267,7 @@ func TestCapacityAndGenesis(t *testing.T) {
 	cursor.Version, _ = live.Resume(cursor)
 	cursor.After = prev
 	live.Progress(cursor)
-	if !c.canCollect(head, protocol.Head{}, time.Time{}) || live.Health().BacklogPaused || live.Pending() != 1 {
+	if !c.canStart() || live.Health().BacklogPaused || live.Pending() != 1 {
 		t.Fatal(live.Health())
 	}
 	t.Chdir("../..")
@@ -818,4 +1353,17 @@ func TestCursorProbe(t *testing.T) {
 			t.Fatal("stale cursor", e)
 		}
 	}
+}
+
+func TestRetiredSourceRequiresArchive(t *testing.T) {
+	t.Run("retired signature without a frozen batch", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusGone)
+		}))
+		defer server.Close()
+		_, err := (commitSource{url: server.URL}).collection().next(t.Context(), 2)
+		if !errors.Is(err, preparedapi.ErrHistoryGone) || !strings.Contains(err.Error(), "H2") || !strings.Contains(err.Error(), "Archive") {
+			t.Fatal("missing signed source diagnosis", err)
+		}
+	})
 }

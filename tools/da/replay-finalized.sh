@@ -8,7 +8,9 @@ accepted=$(jq -er .acceptedID "$work/$name.accepted.json")
 through=$(jq -er .height "$work/$name.accepted.json")
 proofs="$work/accepted-finality"
 checkpoint=$(node --input-type=module -e 'import {verifiedCheckpoint} from "./tools/da/native.mjs";console.log(verifiedCheckpoint(...process.argv.slice(1)))' "$work" "$accepted")
-go build -o "$work/" ./cmd/metis-node ./cmd/metis-da
+args=(-o "$work/")
+if [[ -n ${METIS_RECOVERY_APPROVAL:-} ]]; then args+=(-tags metis_dev_recovery); fi
+go build "${args[@]}" ./cmd/metis-node ./cmd/metis-da
 publications=("$work/metis-da" settlement publications)
 source_flags=(--network "$work/source" --route "$work/route.json" --accepted-id "$accepted")
 evidence="$work/publication-evidence-$name"

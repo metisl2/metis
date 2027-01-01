@@ -76,7 +76,7 @@ func checkInstalledJournal(ctx context.Context, dir, network string, journal pro
 		return n.InstallSignatureRange(ctx, verifier, artifact, nil)
 	}
 	return node.WithOfflineRecords(dir, img, func(records chainview.Records) error {
-		installed, err := da.InstalledSignatureJournal(ctx, journal.StartHeight, journal.EndHeight, journal.SignatureProofVersion, img.Schedule, records)
+		installed, err := da.InstalledSignatureJournal(ctx, journal.StartHeight, journal.EndHeight, journal.SignatureProofVersion, img.Schedule, records.WithContext(ctx))
 		if err != nil {
 			return err
 		}

@@ -98,8 +98,10 @@ func (n *History) replayWitness(ctx context.Context, r *protocol.Record, encoded
 }
 
 // ArchiveCursor retains the authenticated inputs needed by the next stateless
-// replay. It is advanced only after validating the original signed record.
+// replay. A failed attempt returns the same execution position with any
+// authenticated L1 observations retained for the next source.
 type ArchiveCursor struct {
+	sources           sourceTrail
 	Head              protocol.Head
 	Published         l1source.Anchor
 	Applied           common.Hash
@@ -107,7 +109,7 @@ type ArchiveCursor struct {
 }
 
 func (n *History) GenesisArchiveCursor() ArchiveCursor {
-	return ArchiveCursor{n.Records().GenesisHead(), n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.FrozenExecution().OriginStorageRoot}
+	return ArchiveCursor{sourceTrail{}, n.Records().GenesisHead(), n.image.Anchor(), n.image.GenesisAnchorRoot(), n.image.FrozenExecution().OriginStorageRoot}
 }
 
 // CurrentArchiveCursor returns the verified inputs at the current recovery head.
@@ -116,7 +118,7 @@ func (n *Node) CurrentArchiveCursor() ArchiveCursor {
 }
 
 func (n *workingState) archiveCursor() ArchiveCursor {
-	return ArchiveCursor{n.head, n.source.parent, n.source.applied, n.frozen.OriginStorageRoot}
+	return ArchiveCursor{sourceTrail{}, n.head, n.source.parent, n.source.applied, n.frozen.OriginStorageRoot}
 }
 
 // ArchiveCursorAt reopens a trusted installed parent for checking a bundle
@@ -148,27 +150,53 @@ func (n *History) AdvanceProvenArchiveCursor(ctx context.Context, cur ArchiveCur
 	})
 }
 
+// ObserveArchiveSource retains authenticated L1 evidence from a decoded
+// base bundle when the remaining Witness could not be used. Neither the
+// execution parent nor the publication advances on this path.
+func (n *History) ObserveArchiveSource(cur ArchiveCursor, raw []byte) (ArchiveCursor, error) {
+	_, _, err := n.observeArchiveSource(&cur, raw)
+	return cur, err
+}
+
+func (n *History) observeArchiveSource(cur *ArchiveCursor, raw []byte) (l1source.Anchor, *l1source.History, error) {
+	var h l1source.History
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return l1source.Anchor{}, nil, err
+	}
+	parent := cur.Published
+	child, err := h.Successor(n.image.SourceAuthority(), parent)
+	err = cur.sources.compare(parent, child, &h, err)
+	if errors.Is(err, l1source.ErrFinalityConflict) {
+		return child, nil, err
+	}
+	if conflict := n.checkArchiveObservation(parent, child, &h, err); conflict != nil {
+		return child, nil, conflict
+	}
+	if conflict := cur.sources.observe(parent, child, &h, err); conflict != nil {
+		return child, nil, conflict
+	}
+	return child, &h, err
+}
+
 func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b storage.ReplayBundle, replay func(consensus.Round, func(ethdb.Database) core.ChainContext) (consensus.WitnessResult, error)) (ArchiveCursor, *consensus.CandidateOpening, error) {
 	parentRoot, err := n.image.AnchorRoot(cur.Published)
 	if err != nil {
 		return cur, nil, err
 	}
 	anchor := cur.Published
-	if plan != parentRoot {
-		var history l1source.History
-		if err := json.Unmarshal(b.Source, &history); err != nil {
-			return cur, nil, err
-		}
-		anchor, err = history.Successor(n.image.SourceAuthority(), cur.Published)
+	var opening *l1source.History
+	if plan != parentRoot || len(b.Source) > 0 {
+		anchor, opening, err = n.observeArchiveSource(&cur, b.Source)
 		if err != nil {
 			return cur, nil, err
+		}
+		if plan == parentRoot {
+			return cur, nil, errors.New("unexpected archive source for inherited publication plan")
 		}
 		anchor, err = n.image.ResolveOrigin(anchor, plan)
 		if err != nil {
 			return cur, nil, errors.New("archive source differs from signed publication plan")
 		}
-	} else if len(b.Source) != 0 {
-		return cur, nil, errors.New("unexpected archive source for inherited publication plan")
 	}
 	frozen := n.image.FrozenExecution()
 	frozen.OriginStorageRoot = cur.OriginStorageRoot
@@ -180,6 +208,9 @@ func (n *History) advanceArchiveCursor(cur ArchiveCursor, plan common.Hash, b st
 		return cur, nil, err
 	}
 	if next.Head.E != cur.Head.E {
+		if next.Head.H > n.head.H || next.Head.H <= n.Records().HistoryBaseHeight() {
+			cur.sources.advance(cur.Published, anchor, opening, true)
+		}
 		cur.Published, cur.Applied, cur.OriginStorageRoot = anchor, parentRoot, next.OriginStorageRoot
 	}
 	cur.Head = next.Head

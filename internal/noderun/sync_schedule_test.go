@@ -82,7 +82,7 @@ func TestProgressRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	genesis := local.commonHead()
-	if err = local.headerExchange().ObserveNext(signed); err != nil {
+	if err = local.headerExchange().ObserveNext(t.Context(), signed); err != nil {
 		t.Fatal(err)
 	}
 	if got, _, err := source.host.RemoteProgress(ctx, local.host.ID()); err != nil || got != genesis || local.commonHead() != genesis {
@@ -635,7 +635,7 @@ func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	local.acceptGossipHeader(signed, time.Now())
+	local.acceptGossipHeader(t.Context(), signed, time.Now())
 	if local.node.ObservedHeight() != 1 {
 		t.Fatal("missing verified observation")
 	}
@@ -654,7 +654,7 @@ func TestSignedHeaderBeforeAnnouncement(t *testing.T) {
 	if got := outboundCount(t, n, "status"); got != 0 {
 		t.Fatalf("unnecessary refresh %d", got)
 	}
-	if err := local.headerExchange().ObserveNext(signed); err != nil {
+	if err := local.headerExchange().ObserveNext(t.Context(), signed); err != nil {
 		t.Fatalf("late authenticated overlap: %v", err)
 	}
 	// A real discrepancy still requires confirmation.
@@ -907,7 +907,7 @@ func TestRangeHeaderObservationTriggersSourceFailover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = local.headerExchange().ObserveNext(signed); err != nil {
+	if err = local.headerExchange().ObserveNext(t.Context(), signed); err != nil {
 		t.Fatal(err)
 	}
 	if len(local.headerWake) != 0 || !local.evidence.HeaderReceived.IsZero() {
@@ -954,7 +954,7 @@ func TestRestartRestoresObservedSyncTarget(t *testing.T) {
 	}
 	local.headerWake = make(chan struct{}, 1)
 	received := time.Now()
-	local.acceptGossipHeader(signed, received)
+	local.acceptGossipHeader(t.Context(), signed, received)
 	if len(local.headerWake) != 0 || !local.evidence.HeaderReceived.Equal(received) {
 		t.Fatal("live duplicate lost its independent PBTS receipt or woke the scheduler twice")
 	}

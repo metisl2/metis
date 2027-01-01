@@ -344,7 +344,7 @@ func TestOverlapHeadCommitments(t *testing.T) {
 	})
 	exchange := HeaderExchange{
 		Host: a, Head: func() protocol.Head { return local },
-		InstalledHeadAt: func(h uint64) (protocol.Head, error) {
+		InstalledHeadAt: func(_ context.Context, h uint64) (protocol.Head, error) {
 			if h != historical.H {
 				t.Fatalf("unexpected height %d", h)
 			}

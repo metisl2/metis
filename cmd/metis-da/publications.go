@@ -8,7 +8,7 @@ import (
 
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/cli"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
 )
 
 func publicationsCommand(collect bool) *cobra.Command {
@@ -37,13 +37,13 @@ func publicationsCommand(collect bool) *cobra.Command {
 			_ = cmd.MarkFlagRequired(name)
 		}
 		run = func(cmd *cobra.Command, image *genesis.Image) error {
-			return l1sync.CollectPublications(cmd.Context(), image, *route, *references, *registration, *accepted, *dir, checkpointID, id)
+			return publication.Collect(cmd.Context(), image, *route, *references, *registration, *accepted, *dir, checkpointID, id)
 		}
 	} else {
 		through := f.Uint64("through", 0, "target Accepted consensus height")
 		_ = cmd.MarkFlagRequired("through")
 		run = func(cmd *cobra.Command, image *genesis.Image) error {
-			batches, err := l1sync.VerifyPublications(cmd.Context(), image, *route, *dir, *through, id)
+			batches, err := publication.VerifyFinalized(cmd.Context(), image, *route, *dir, *through, id, publication.ExactEndpoint)
 			if err != nil {
 				return err
 			}

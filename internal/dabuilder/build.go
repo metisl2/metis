@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"time"
 
@@ -26,6 +27,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		return err
 	}
 	return metisnode.WithOfflineRecords(dir, img, func(records chainview.Records) error {
+		records = records.WithContext(ctx)
 		a, err := da.OpenArchive(db, false)
 		if err != nil {
 			return err
@@ -39,13 +41,31 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		if through > records.Head().H {
 			return errors.New("requested range is not committed")
 		}
-		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
+		readInstalled := func(ctx context.Context, h uint64) ([]byte, error) {
+			data, err := records.WithContext(ctx).InstalledRecord(h)
+			if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+				return nil, fmt.Errorf("signed record at H%d: %w, use an Archive", h, err)
+			}
+			return data, err
+		}
 		policy := da.CollectionPolicy{Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
 		return buildRange(ctx, out, a, schedule, anchor, cursor.Target, policy, records.InstalledHeadAt, next)
 	})
 }
 
 func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule protocol.Schedule, anchor protocol.Head, target da.SettlementTarget, policy da.CollectionPolicy, installed func(uint64) (protocol.Head, error), next bool) error {
+	policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) { return installed(h) }
+	// A proof-backed height may lack its original signatures. Only an
+	// optional repair can skip it. Fresh reads and selected retries must
+	// preserve the source's height-specific diagnostic.
+	required := policy.ReadInstalled
+	policy.ReadInstalled = func(ctx context.Context, h uint64) ([]byte, error) {
+		raw, err := required(ctx, h)
+		if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+			return nil, nil
+		}
+		return raw, err
+	}
 	parent, first, err := a.ResumeRange(ctx, anchor, target, schedule, installed, policy, next)
 	if err != nil {
 		return err
@@ -55,7 +75,26 @@ func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule prot
 		return encoder.Encode(first)
 	}
 	for parent.H < policy.Through {
-		p, err := a.Collect(ctx, parent, target, schedule, policy, policy.ReadInstalled)
+		var chain []da.Prepared
+		if !next {
+			chain, err = a.SelectFrozenChain(ctx, parent, target, schedule, policy)
+			if err != nil {
+				return err
+			}
+		}
+		if len(chain) > 0 {
+			for _, p := range chain {
+				if err := encoder.Encode(p); err != nil {
+					return err
+				}
+			}
+			parent, err = installed(chain[len(chain)-1].Manifest.EndHeight)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		p, err := a.Collect(ctx, parent, target, schedule, policy, required)
 		if err != nil {
 			return err
 		}

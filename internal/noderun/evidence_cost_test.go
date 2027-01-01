@@ -62,6 +62,7 @@ func TestHistoryEvidenceCosts(t *testing.T) {
 				if mode == "mixed" {
 					start, end = 2, 2
 				}
+				local.mu.VerifyFinality = fixtureFinality
 				view = serveCostManifest(t, sender, raw, start, end)
 			}
 			metrics, err := telemetry.New(ctx, telemetry.Config{}, "observer", io.Discard)

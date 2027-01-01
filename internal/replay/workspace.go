@@ -21,11 +21,11 @@ import (
 )
 
 type replayWorkspace struct {
-	dir, target, previous string
-	node                  *metisnode.Node
-	lock                  *flock.Flock
-	previousCL            *pebblev2.Lock
-	published             bool
+	dir, target, previous, generation string
+	node                              *metisnode.Node
+	lock                              *flock.Flock
+	previousCL                        *pebblev2.Lock
+	published                         bool
 }
 
 func newReplayWorkspace(ctx context.Context, dir string, image *genesis.Image, resume bool, snapshot string) (_ *replayWorkspace, err error) {
@@ -75,6 +75,9 @@ func (w *replayWorkspace) open(ctx context.Context, dir string, image *genesis.I
 	if err != nil {
 		return err
 	}
+	if err := w.register(); err != nil {
+		return err
+	}
 	w.node, err = metisnode.OpenNodeContext(ctx, w.dir, image)
 	if err != nil {
 		return err
@@ -87,11 +90,22 @@ func (w *replayWorkspace) open(ctx context.Context, dir string, image *genesis.I
 	return nil
 }
 
+// Make the entire copy durable before registering it. After the rename
+// and parent directory sync, recovery can rely on the staged CL even if
+// the process stops before opening the node.
+func (w *replayWorkspace) register() error {
+	if err := syncReplayWorkspace(w.dir); err != nil {
+		return fmt.Errorf("sync replay workspace before registration: %w", err)
+	}
+	w.generation = w.dir
+	return w.move(storage.ReplayStagingDir)
+}
+
 func lockDestination(dir string) (*flock.Flock, error) {
 	if dir == "" {
 		return nil, errors.New("replay datadir required")
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil { // #nosec G703 -- the operator selects the complete replay destination.
 		return nil, err
 	}
 	lock := flock.New(filepath.Join(dir, storage.ObserverLockFile))
@@ -102,13 +116,36 @@ func lockDestination(dir string) (*flock.Flock, error) {
 	return lock, nil
 }
 
+const pendingConflict = storage.ReplayPendingConflict
+
+// The destination lock serializes publication and any retry after an I/O error.
 func checkConflict(dir string) error {
-	if _, err := os.Lstat(filepath.Join(dir, storage.ReplayConflictFile)); err == nil {
-		return consensus.ErrSafetyHalt
-	} else if !errors.Is(err, os.ErrNotExist) {
+	pending, err := storage.PendingReplay(dir)
+	if err != nil || pending == "" {
 		return err
 	}
-	return nil
+	if filepath.Base(pending) == storage.ReplayConflictFile {
+		return consensus.ErrSafetyHalt
+	}
+	w := replayWorkspace{dir: pending, target: filepath.Join(dir, "genesis")}
+	w.previous, err = storage.ReplayGeneration(dir)
+	if err != nil {
+		return err
+	}
+	if w.previous != "" {
+		w.previousCL, err = pebblev2.LockDirectory(filepath.Join(w.target, "cl"), vfs.Default)
+		if err != nil {
+			return err
+		}
+	}
+	err = w.retainConflict()
+	if w.previousCL != nil {
+		err = errors.Join(err, w.previousCL.Close())
+	}
+	if err != nil {
+		return fmt.Errorf("finish pending replay conflict: %w", err)
+	}
+	return errors.Join(consensus.ErrSafetyHalt, storage.DiscardReplayStage(w.dir))
 }
 
 func replayDestination(target string, resume bool) (string, error) {
@@ -138,6 +175,9 @@ func copyReplaySnapshot(destination, source string) error {
 	if err != nil || !locked {
 		return errors.Join(err, errors.New("snapshot seed directory is locked"), lock.Close())
 	}
+	if err := checkConflict(source); err != nil {
+		return errors.Join(err, lock.Close())
+	}
 	sourceGenesis := filepath.Join(source, "genesis")
 	cl, err := pebblev2.LockDirectory(filepath.Join(sourceGenesis, "cl"), vfs.Default)
 	if err != nil {
@@ -161,9 +201,15 @@ func (w *replayWorkspace) publish(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if w.node.Halted() {
+		return consensus.ErrSafetyHalt
+	}
 	err := w.node.Close()
 	w.node = nil
 	if err != nil {
+		return err
+	}
+	if err := w.move(filepath.Base(w.generation)); err != nil {
 		return err
 	}
 	stageLink := filepath.Join(w.dir, "publish-link")
@@ -199,7 +245,31 @@ func (w *replayWorkspace) publish(ctx context.Context) error {
 	return nil
 }
 
-func (w *replayWorkspace) close() (err error) {
+func (w *replayWorkspace) move(name string) error {
+	dir := filepath.Dir(w.target)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.Rename(filepath.Base(w.dir), name); err != nil {
+		return err
+	}
+	w.dir = filepath.Join(dir, name)
+	return syncRoot(root)
+}
+
+func (w *replayWorkspace) close() error {
+	cleanup, err := w.finish()
+	if cleanup != nil {
+		err = errors.Join(err, cleanup())
+	}
+	return err
+}
+
+// finish transfers any halt before unlocking. Only the caller's private,
+// unregistered scratch directory may be removed after the lock is released.
+func (w *replayWorkspace) finish() (cleanup func() error, err error) {
 	if w.lock != nil {
 		defer func() { err = errors.Join(err, w.lock.Close()) }()
 	}
@@ -212,18 +282,34 @@ func (w *replayWorkspace) close() (err error) {
 		w.node = nil
 		if halted {
 			if retainErr := w.retainConflict(); retainErr != nil {
-				return errors.Join(err, fmt.Errorf("retain replay conflict from %s: %w", w.dir, retainErr))
+				return nil, errors.Join(err, fmt.Errorf("retain replay conflict from %s: %w", w.dir, retainErr))
 			}
 		}
 	}
-	if !w.published && w.dir != "" {
-		err = errors.Join(err, os.RemoveAll(w.dir))
+	if w.published || w.dir == "" {
+		return nil, err
 	}
-	return err
+	if w.generation != "" && w.dir != w.generation {
+		if moveErr := w.move(filepath.Base(w.generation)); moveErr != nil {
+			return nil, errors.Join(err, moveErr)
+		}
+	}
+	dir := w.dir
+	return func() error {
+		return os.RemoveAll(dir) // #nosec G703 -- private MkdirTemp generation, unregistered and unpublished.
+	}, err
 }
 
 // Retain an authenticated halt while leaving the previous Common Head installed.
 func (w *replayWorkspace) retainConflict() error {
+	dir := filepath.Dir(w.target)
+	// Once the live node reports a halt, an unreadable or missing marker
+	// must block retry on either destination until the CL is recovered.
+	if filepath.Base(w.dir) != pendingConflict {
+		if err := w.move(pendingConflict); err != nil {
+			return err
+		}
+	}
 	stage, err := pebble.New(filepath.Join(w.dir, "genesis", "cl"), 16, 16, "", true)
 	if err != nil {
 		return err
@@ -235,19 +321,36 @@ func (w *replayWorkspace) retainConflict() error {
 	if w.previous != "" {
 		return storage.StoreLockedReplayConflict(filepath.Join(w.target, "cl"), w.previousCL, evidence)
 	}
-	root, err := os.OpenRoot(filepath.Dir(w.target))
+	return publishReplayFile(dir, storage.ReplayConflictFile, func(f *os.File) error {
+		_, err := f.Write(evidence)
+		return err
+	})
+}
+
+// Sync the complete file before exposing its name under the destination
+// lock. The checkpoint and halt evidence use the same publication order.
+func publishReplayFile(dir, name string, write func(*os.File) error) error {
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	marker, err := root.OpenFile(storage.ReplayConflictFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	file, err := os.CreateTemp(dir, ".da-replay-tmp-*")
 	if err != nil {
 		return err
 	}
-	_, err = marker.Write(evidence)
-	if err := errors.Join(err, marker.Sync(), marker.Close()); err != nil {
+	temp := filepath.Base(file.Name())
+	defer func() { _ = root.Remove(temp) }()
+	if err := errors.Join(write(file), file.Sync(), file.Close()); err != nil {
 		return err
 	}
+	if err := root.Rename(temp, name); err != nil {
+		return err
+	}
+	return syncRoot(root)
+}
+
+func syncRoot(root *os.Root) error {
 	parent, err := root.Open(".")
 	if err != nil {
 		return err

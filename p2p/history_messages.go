@@ -31,11 +31,13 @@ type ReplayPublication struct {
 	Replay storage.SignedReplay
 }
 
+// FetchBundle returns a fully decoded base bundle even when a subsequent
+// Witness page fails. Its Source can be authenticated independently.
 func (h *Host) FetchBundle(ctx context.Context, id peer.ID, height uint64) (storage.ReplayBundle, error) {
-	return h.fetchBundle(ctx, id, height, h.Call, false)
+	return h.fetchBundle(ctx, id, height, h.Call, directWitness)
 }
 
-func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call historyCall, relayed bool) (b storage.ReplayBundle, retErr error) {
+func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call historyCall, route witnessRoute) (b storage.ReplayBundle, retErr error) {
 	ctx, end := telemetry.Start(ctx, "sync", "bundle_fetch")
 	defer func() { end(telemetry.Result(retErr)) }()
 	m, err := h.historyManifest(ctx, id, height, 0, storage.WitnessIndex{}, call)
@@ -50,7 +52,7 @@ func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call 
 		return b, err
 	}
 	if err = Decode(raw, &b); err != nil {
-		return b, errors.Join(ErrInvalidBundle, err)
+		return storage.ReplayBundle{}, errors.Join(ErrInvalidBundle, err)
 	}
 	if m.Witness == (storage.WitnessIndex{}) {
 		return b, nil
@@ -65,7 +67,7 @@ func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call 
 		return b, errBackgroundBusy
 	}
 	defer stage.mu.Unlock()
-	f, err := stage.open(m.Witness, id, relayed)
+	f, err := stage.open(m.Witness, id, route)
 	if err != nil {
 		return b, err
 	}
@@ -91,10 +93,11 @@ func (h *Host) fetchBundle(ctx context.Context, id peer.ID, height uint64, call 
 type HeaderSource interface {
 	HistoryHead
 	FirstSignedRecord() (uint64, error)
-	SignedHeaderAt(uint64) (protocol.SignedHeader, error)
 }
 
-func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
+// Parent and coverage are locators. Open only the signed headers actually
+// served, even when the preceding height needs a different proof to replay.
+func (q HeaderRangeRequest) EncodePage(node HeaderSource, signed func(uint64) (protocol.SignedHeader, error)) ([]byte, error) {
 	if q.Start == 0 || q.Limit == 0 || q.Limit > HeaderPageSize {
 		return nil, errors.New("invalid header range")
 	}
@@ -120,7 +123,7 @@ func (q HeaderRangeRequest) EncodePage(node HeaderSource) ([]byte, error) {
 		first, last = overlap, overlap
 	}
 	for i := first; i <= last && uint64(len(page.Headers)) < q.Limit; i++ {
-		h, err := node.SignedHeaderAt(i)
+		h, err := signed(i)
 		if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
 			break
 		}

@@ -255,10 +255,8 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 		t.Fatalf("unsigned replay input without a signature sidecar: %v", inputErr)
 	}
 
-	// The ledger fallback also reads the evidence a height installed from a
-	// proven range refers to, and the history of its source. The rows here
-	// name such evidence for height 1; the fallback checks that it covers the
-	// height, not the proof.
+	// Replaying H1 opens the full retained interval even when the requested
+	// parent precedes its endpoint. Bind both kinds of evidence to H1–H5.
 	replay, err := n.InstalledView().ReplayInput(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
@@ -268,11 +266,7 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	journal := protocol.SignaturePublicValues{
-		NetworkInstanceID: common.Hash(network), ProtocolVersion: 1, SignatureProofVersion: 1,
-		StartHeight: 1, EndHeight: last, ParentBlockID: common.Hash{1}, LastBlockID: common.Hash{2}, AuthListCommitment: common.Hash{3},
-	}
-	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: common.Hash{1}, VerifyingKeyID: common.Hash{2}, FormatID: common.Hash{3}, PublicValues: journal.Bytes(), Proof: []byte{1}}
+	_, proof, _ := installedTestRange(t, n, 1, last)
 	artifactID, err := proof.ID()
 	if err != nil {
 		t.Fatal(err)
@@ -282,12 +276,20 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	manifests := da.SettledManifests{{
-		NetworkInstanceID: common.Hash(network), DACodecVersion: da.DevelopmentCodecVersion,
-		StartHeight: 1, EndHeight: last, StartExecutionTime: heads[1].Time, EndExecutionTime: n.Head().Time,
-	}}
-	finalized := finalizedRangeEvidence{Route: common.Hash{4}, Manifests: manifests}
-	finalized.Record.ID, finalized.Record.RegisteredID = common.Hash{5}, common.Hash{6}
+	manifest, err := da.SummarizeReplayRange(1, last, n.Records().InstalledReplay, image.Schedule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := n.InstalledOutbox(n.Head())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.coordinator.VerifyFinality = fixtureObserver
+	manifests := da.SettledManifests{manifest}
+	finalized := finalizedRangeEvidence{
+		Route: common.Hash{4}, Manifests: manifests,
+		Record: protocol.FinalizedRange{ID: common.Hash{5}, RegisteredID: common.Hash{6}, Head: n.Head().BlockAnchor(), Outbox: &box},
+	}
 	if finalized.Record.BatchCommitment, err = manifests.ID(); err != nil {
 		t.Fatal(err)
 	}
@@ -344,6 +346,23 @@ func TestReplayParentBeforeStoredOpening(t *testing.T) {
 			t.Fatalf("parent with its %s restored: %v", c.name, err)
 		}
 		if c.reference != nil {
+			// H5 is outside the H3 ledger replay but required to authenticate
+			// the retained range. Its absence must reach the RPC as -32001.
+			key := storage.ReplayKey(last)
+			tail, err := n.cl.Get(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := n.cl.Delete(key); err != nil {
+				t.Fatal(err)
+			}
+			err = call()
+			if putErr := n.cl.Put(key, tail); putErr != nil {
+				t.Fatal(putErr)
+			}
+			if coded, ok := errors.AsType[gethrpc.Error](err); !ok || coded.ErrorCode() != storage.HistoryUnavailableCode {
+				t.Fatalf("missing tail of %s: %v", c.name, err)
+			}
 			if err := n.cl.Delete(c.reference); err != nil {
 				t.Fatal(err)
 			}

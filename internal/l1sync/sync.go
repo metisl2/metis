@@ -10,12 +10,12 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/metisl2/metis/internal/settlementview"
-
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/genesis"
+	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/settlementview"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
@@ -28,7 +28,7 @@ type settlementNode interface {
 }
 
 type Sync struct {
-	route                route
+	route                publication.Route
 	evidence             string
 	authority            l1source.Authority
 	primary, independent l1source.Reference
@@ -44,14 +44,14 @@ type Sync struct {
 	finalized map[uint64]finalizedRecord
 	ordered   []protocol.FinalizedRange
 
-	safe      l1Point
+	safe      publication.Point
 	safeLocal protocol.Head
-	canonical l1Point   // owned by PollSettlement
-	da        daTracker // owned by PollDA after startup
+	canonical publication.Point // owned by PollSettlement
+	da        daTracker         // owned by PollDA after startup
 }
 
 func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, source *l1source.Archive, openHistory func() (*node.History, func()), primary, independent l1source.Reference) (*Sync, error) {
-	r, err := readRoute(routeFile, image)
+	r, err := publication.ReadRoute(routeFile, image)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +75,24 @@ func Open(dir, routeFile, evidence string, image *genesis.Image, n *node.Node, s
 	if err := s.restore(); err != nil {
 		return nil, errors.Join(err, db.Close())
 	}
+	// Index rows are only locators until their exact L1 openings have
+	// been reauthenticated. Never publish a partial or corrupt prefix.
+	for height, record := range s.finalized {
+		opening, err := s.opening(record.Range)
+		if err == nil {
+			_, err = opening.CheckRecord(image, r.Instance, record.Range)
+		}
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("finalized H%d: %w", height, err), db.Close())
+		}
+		if record.BeaconSlot != opening.Index.Registration.Slot || record.Registration != point(opening.Index.Finality.Header) {
+			return nil, errors.Join(errors.New("inconsistent finalized registration index"), db.Close())
+		}
+	}
+	if err := s.publishFinalized(); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	n.SetFinalitySource(s.opening)
 	s.da.schedule = image.Schedule
 	if err := s.publish(func(v *protocol.SettlementFacts) { v.DATracking = true }); err != nil {
 		return nil, errors.Join(err, db.Close())
@@ -140,7 +158,7 @@ func (s *Sync) restore() error {
 		if err := json.Unmarshal(iter.Value(), &record); err != nil {
 			return err
 		}
-		if _, ok := s.route.rules.Versions[record.Range.HistoryVersion]; !ok {
+		if _, ok := s.route.Rules.Versions[record.Range.HistoryVersion]; !ok {
 			return errors.New("unsupported history version in settlement index")
 		}
 		// A singleton also stores a list commitment. No individual BatchID
@@ -153,7 +171,7 @@ func (s *Sync) restore() error {
 	if err := iter.Error(); err != nil {
 		return err
 	}
-	return s.publishFinalized()
+	return nil
 }
 
 func (s *Sync) publish(update func(*protocol.SettlementFacts)) error {

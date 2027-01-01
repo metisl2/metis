@@ -23,12 +23,12 @@ var ErrNoHeaderService = errors.New("peer does not serve header ranges")
 type HeaderExchange struct {
 	Host            *Host
 	Head            func() protocol.Head
-	InstalledHeadAt func(uint64) (protocol.Head, error)
-	CheckOverlap    func(protocol.SignedHeader) error
-	ObserveNext     func(protocol.SignedHeader) error
+	InstalledHeadAt func(context.Context, uint64) (protocol.Head, error)
+	CheckOverlap    func(context.Context, protocol.SignedHeader) error
+	ObserveNext     func(context.Context, protocol.SignedHeader) error
 	Install         func(context.Context, peer.ID, protocol.SignedHeader, storage.SignedReplay) error
 	Range           func(HeaderRangeRequest) ([]byte, error)
-	Gossip          func(protocol.SignedHeader, time.Time) pubsub.ValidationResult
+	Gossip          func(context.Context, protocol.SignedHeader, time.Time) pubsub.ValidationResult
 }
 
 func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
@@ -58,7 +58,7 @@ func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
 	overlap := min(parent.H, page.Head.H)
 	if len(page.Headers) == 1 && overlap > 0 && page.Headers[0].Header.Height == overlap {
 		// Authenticate signed evidence even if the unsigned tip is inconsistent.
-		if err := s.CheckOverlap(page.Headers[0]); err != nil {
+		if err := s.CheckOverlap(ctx, page.Headers[0]); err != nil {
 			return err
 		}
 	} else if len(page.Headers) > 0 {
@@ -67,12 +67,12 @@ func (s HeaderExchange) SyncPage(ctx context.Context, id peer.ID) error {
 	if page.Head.H > parent.H {
 		return ErrMissingHistory
 	}
-	return s.checkPageHead(parent, page.Head)
+	return s.checkPageHead(ctx, parent, page.Head)
 }
 
-func (s HeaderExchange) checkPageHead(installed, advertised protocol.Head) error {
+func (s HeaderExchange) checkPageHead(ctx context.Context, installed, advertised protocol.Head) error {
 	if advertised.H < installed.H {
-		historical, err := s.InstalledHeadAt(advertised.H)
+		historical, err := s.InstalledHeadAt(ctx, advertised.H)
 		if err != nil {
 			return err
 		}
@@ -95,13 +95,13 @@ func (s HeaderExchange) importPage(ctx context.Context, id peer.ID, parent proto
 	}
 	installed := s.Head()
 	if installed.H >= page.Head.H {
-		return s.checkPageHead(installed, page.Head)
+		return s.checkPageHead(ctx, installed, page.Head)
 	}
 	return nil
 }
 
 func (s HeaderExchange) importHeader(ctx context.Context, id peer.ID, h protocol.SignedHeader) error {
-	if err := s.ObserveNext(h); err != nil {
+	if err := s.ObserveNext(ctx, h); err != nil {
 		return err
 	}
 	// ObserveNext authenticates a late overlap under the coordinator lock.
@@ -201,7 +201,7 @@ func (s HeaderExchange) ServeRange(_ peer.ID, data []byte) ([]byte, error) {
 	return s.Range(q)
 }
 
-func (s HeaderExchange) ValidateGossip(_ context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
+func (s HeaderExchange) ValidateGossip(ctx context.Context, from peer.ID, m *pubsub.Message) pubsub.ValidationResult {
 	var h protocol.SignedHeader
 	if err := Decode(m.Data, &h); err != nil {
 		return pubsub.ValidationReject
@@ -210,7 +210,7 @@ func (s HeaderExchange) ValidateGossip(_ context.Context, from peer.ID, m *pubsu
 		return pubsub.ValidationAccept
 	}
 	received, _ := m.ValidatorData.(time.Time)
-	return s.Gossip(h, received)
+	return s.Gossip(ctx, h, received)
 }
 
 func (m *PublicMesh) PublishHeader(ctx context.Context, header protocol.SignedHeader) error {

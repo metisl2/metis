@@ -1,11 +1,13 @@
 package noderun
 
 import (
+	"bufio"
 	"context"
 	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 
@@ -15,6 +17,7 @@ import (
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/l1source"
 
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/p2p"
@@ -95,6 +98,9 @@ func (s *service) syncFinalizedRange(ctx context.Context, step *historyStep, can
 		if err == nil {
 			start, end := m.First().StartHeight, m.Last().EndHeight
 			if start <= parent.H+1 && end == f.Head.H {
+				if err := s.node.CheckFinalizedDownload(f, m.First(), s.signer != nil); err != nil {
+					return err
+				}
 				return s.syncEvidenceSuffix(ctx, step, start, end, nil, m)
 			}
 			err = fmt.Errorf("range H%d-H%d cannot extend H%d to H%d", start, end, parent.H, f.Head.H)
@@ -123,11 +129,11 @@ func (s *service) syncEvidenceSuffix(ctx context.Context, step *historyStep, sta
 	if err := s.stageEvidenceSuffix(ctx, from, parent, start, end, m, file); err != nil {
 		return err
 	}
-	decoder := gob.NewDecoder(file) // #nosec G709 -- private unlinked file encoded locally from typed records below.
+	reader := bufio.NewReader(file)
 	load := func(h uint64) (metisnode.EvidenceHeight, error) {
 		var row stagedHeight
 		var input metisnode.EvidenceHeight
-		if err := decoder.Decode(&row); err != nil {
+		if err := gob.NewDecoder(reader).Decode(&row); err != nil { // #nosec G709 -- private unlinked file of locally encoded rows.
 			return input, err
 		}
 		if err := protocol.UnmarshalSSZ(&input.Record, row.Record); err != nil {
@@ -155,61 +161,105 @@ func (row *stagedHeight) size() int {
 	return n
 }
 
+// A standalone signature proof has one staging budget. The authenticated
+// manifest list instead bounds the expanded records of each Batch, even
+// when an installed prefix lets the download skip entire Batches.
+type evidenceBudget struct {
+	remaining da.SettledManifests
+	used      int
+}
+
+func (b *evidenceBudget) admit(h uint64, row *stagedHeight) error {
+	if b.remaining == nil {
+		b.used += row.size()
+		if b.used > maxSignatureStageBytes {
+			return errors.New("history range exceeds staging budget")
+		}
+		return nil
+	}
+	for h > b.remaining.First().EndHeight {
+		b.remaining = b.remaining[1:]
+		b.used = 0
+	}
+	b.used += len(row.Record)
+	if b.used > da.MaxBatchBytes {
+		return errors.New("finalized replay inputs exceed expanded Batch budget")
+	}
+	return nil
+}
+
 func (s *service) stageEvidenceSuffix(ctx context.Context, from peer.ID, parent protocol.Head, start, end uint64, m da.SettledManifests, file *os.File) error {
 	peers := s.host.EvidenceSources(from)
-	// Keep one height in memory. A single authenticated settlement can
-	// contain 64 expanded Batches and many more than 1024 heights. The old
-	// admission budget still applies to standalone signature proof downloads.
-	encoder := gob.NewEncoder(file)
-	var used, expanded int
-	var batch int
-	base := s.node.History().Records().HistoryBaseHeight()
+	budget := evidenceBudget{remaining: m}
+	s.mu.Lock()
+	view, installed := s.node.History(), s.node.CurrentArchiveCursor()
+	s.mu.Unlock()
+	if installed.Head != parent {
+		return errSyncing
+	}
+	base := view.Records().HistoryBaseHeight()
+	cursor := installed
 	first := parent.H + 1
 	if start <= base {
 		if start != 1 {
 			return errors.New("snapshot overlap needs a range with an authenticated parent")
 		}
 		first = start
+		cursor = view.GenesisArchiveCursor()
 	}
 	for h := first; ; h++ {
 		if h > base && h <= parent.H {
 			h = parent.H + 1
 		}
-		input, err := s.fetchEvidenceHeight(ctx, peers, h)
+		parentSlot := cursor.Published.BeaconSlot
+		input, err := s.fetchEvidenceHeight(ctx, peers, h, view, &cursor)
+		if errors.Is(err, l1source.ErrFinalityConflict) {
+			return s.confirmArchiveFailure(err)
+		}
 		if err != nil {
 			return err
+		}
+		if h == base {
+			cursor, err = view.ResumeAfterSnapshot(cursor, installed)
+			if err != nil {
+				return err
+			}
 		}
 		raw, err := protocol.MarshalSSZ(&input.Record)
 		if err != nil {
 			return err
 		}
 		row := stagedHeight{raw, input.Source, input.Witness, input.Keys}
-		if m == nil {
-			used += row.size()
-			if used > maxSignatureStageBytes {
-				return errors.New("history range exceeds staging budget")
-			}
-		} else {
-			for h > m[batch].EndHeight {
-				batch++
-				expanded = 0
-			}
-			expanded += len(raw)
-			if expanded > da.MaxBatchBytes {
-				return errors.New("finalized replay inputs exceed expanded Batch budget")
-			}
+		if err := budget.admit(h, &row); err != nil {
+			return err
 		}
-		if err := encoder.Encode(row); err != nil {
+		if err := row.stage(file, &cursor, h > base && cursor.Published.BeaconSlot > parentSlot); err != nil {
 			return err
 		}
 		if h == end {
 			break
 		}
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return err
+	_, err := file.Seek(0, io.SeekStart)
+	return err
+}
+
+// Encode independent rows. A delayed L1 endpoint can require the original
+// UPDATE long after the download has advanced past it. Read only its Source.
+func (row *stagedHeight) stage(file *os.File, cursor *metisnode.ArchiveCursor, published bool) error {
+	if published {
+		offset, err := file.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
+		cursor.IndexPublishedSource(func() ([]byte, error) {
+			var prior struct{ Source []byte }
+			section := io.NewSectionReader(file, offset, math.MaxInt64-offset)
+			err := gob.NewDecoder(section).Decode(&prior) // #nosec G709 -- private unlinked staging row.
+			return prior.Source, err
+		})
 	}
-	return nil
+	return gob.NewEncoder(file).Encode(row)
 }
 
 // Serialize final admission and publication after all network reads have completed.
@@ -239,7 +289,7 @@ func (w chainWriter) installRange(ctx context.Context, end uint64, a *protocol.P
 	s := w.service
 	install := func() error {
 		if m != nil {
-			return s.node.InstallFinalizedRange(ctx, m, load)
+			return s.node.InstallFinalizedRange(ctx, m, load, s.signer != nil && load != nil)
 		}
 		return s.node.InstallSignatureRange(ctx, s.proofVerifier, a, load)
 	}
@@ -256,7 +306,7 @@ func (w chainWriter) installRange(ctx context.Context, end uint64, a *protocol.P
 
 // The record and auxiliary material may come from different peers. Header
 // identities select the record; the node verifies the witness against its parent.
-func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSources, h uint64) (metisnode.EvidenceHeight, error) {
+func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSources, h uint64, view *metisnode.History, cursor *metisnode.ArchiveCursor) (metisnode.EvidenceHeight, error) {
 	var input metisnode.EvidenceHeight
 	for _, id := range peers.Records {
 		page, err := s.host.HistoryAvailability(ctx, id, p2p.AvailabilityRequest{Height: h})
@@ -272,39 +322,86 @@ func (s *service) fetchEvidenceHeight(ctx context.Context, peers p2p.EvidenceSou
 	if input.Record.Header.Height != h {
 		return input, p2p.ErrMissingHistory
 	}
-	for _, source := range []struct {
-		ids   []peer.ID
-		fetch func(context.Context, peer.ID, uint64) (storage.ReplayBundle, error)
-	}{{peers.Witnesses, s.host.FetchBundle}, {peers.Relays, s.host.FetchRelayedBundle}} {
-		for _, id := range source.ids {
-			b, err := source.fetch(ctx, id, h)
-			if err != nil || len(b.Witness) == 0 {
-				continue
-			}
-			if len(b.Record) > 0 {
-				r, err := protocol.DecodeRecord(b.Record)
-				if err != nil || r.Header != input.Record.Header {
-					continue
-				}
-			}
-			input.Source, input.Witness = b.Source, b.Witness
-			break
-		}
-		if len(input.Witness) > 0 {
-			break
-		}
-	}
-	if len(input.Witness) == 0 {
-		return input, p2p.ErrMissingWitness
+	next, err := s.fetchEvidenceWitness(ctx, peers, view, *cursor, &input)
+	if err != nil {
+		return input, err
 	}
 	if protocol.CommitResult(input.Record.Header.Kind) == protocol.Normal {
-		var err error
-		input.Keys, err = s.fetchRangeKeys(ctx, s.node.History(), peers.Keys, &input.Record)
+		input.Keys, err = s.fetchRangeKeys(ctx, view, peers.Keys, &input.Record)
 		if err != nil {
 			return input, err
 		}
 	}
+	*cursor = next
 	return input, nil
+}
+
+// Keep each attempt scoped to this height. A different Archive may require
+// an entirely different Manifest, even for the same authenticated record.
+func (s *service) fetchEvidenceWitness(ctx context.Context, peers p2p.EvidenceSources, view *metisnode.History, parent metisnode.ArchiveCursor, input *metisnode.EvidenceHeight) (metisnode.ArchiveCursor, error) {
+	h := input.Record.Header.Height
+	try := func(b storage.ReplayBundle, err error) (metisnode.ArchiveCursor, error) {
+		if err == nil {
+			err = matchEvidenceBundle(b, &input.Record)
+		}
+		if err != nil {
+			if len(b.Source) != 0 {
+				var sourceErr error
+				parent, sourceErr = view.ObserveArchiveSource(parent, b.Source)
+				if errors.Is(sourceErr, l1source.ErrFinalityConflict) {
+					return parent, sourceErr
+				}
+			}
+			return parent, err
+		}
+		next, _, err := view.AdvanceProvenArchiveCursor(ctx, parent, &input.Record, b)
+		if err == nil {
+			input.Source, input.Witness = b.Source, b.Witness
+		} else {
+			// The execution parent is unchanged. Carry authenticated L1
+			// observations across both direct and relayed retries.
+			parent = next
+		}
+		return next, err
+	}
+	stop := func(err error) bool {
+		return err == nil || errors.Is(err, l1source.ErrFinalityConflict) || errors.Is(err, protocol.ErrUnsupportedVersion)
+	}
+	for _, id := range peers.Witnesses {
+		next, err := try(s.host.FetchBundle(ctx, id, h))
+		if stop(err) {
+			return next, err
+		}
+		if ctx.Err() != nil {
+			return parent, ctx.Err()
+		}
+	}
+	for _, id := range peers.Relays {
+		for _, alternate := range []bool{false, true} {
+			next, err := try(s.host.FetchRelayedBundle(ctx, id, h, alternate))
+			if stop(err) {
+				return next, err
+			}
+			if ctx.Err() != nil {
+				return parent, ctx.Err()
+			}
+		}
+	}
+	return parent, p2p.ErrMissingWitness
+}
+
+// A proven record may be available separately from the base bundle.
+func matchEvidenceBundle(b storage.ReplayBundle, record *protocol.ReplayRecord) error {
+	if len(b.Witness) == 0 {
+		return p2p.ErrMissingWitness
+	}
+	if len(b.Record) != 0 {
+		r, err := protocol.DecodeRecord(b.Record)
+		if err != nil || r.Header != record.Header {
+			return p2p.ErrMissingWitness
+		}
+	}
+	return nil
 }
 
 func (s *service) fetchRangeKeys(ctx context.Context, view *metisnode.History, peers []peer.ID, r *protocol.ReplayRecord) (map[protocol.Hash]protocol.SigningKey, error) {
@@ -374,7 +471,17 @@ func (s *service) checkPeerSignatureConflict(ctx context.Context, from peer.ID, 
 			break
 		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.revokeOnHalt(s.node.CheckSignatureConflict(ctx, s.proofVerifier, a, records))
+	for {
+		confirm, err := s.node.PrepareSignatureConflict(ctx, s.proofVerifier, a, records)
+		s.mu.Lock()
+		var retry bool
+		if err == nil {
+			retry, err = confirm()
+		}
+		err = s.revokeOnHalt(err)
+		s.mu.Unlock()
+		if !retry {
+			return err
+		}
+	}
 }

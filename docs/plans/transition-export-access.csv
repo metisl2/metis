@@ -1,0 +1,25 @@
+phase,case,row,certificate,batch,finality,registration,accepted,parent,replay_heights
+base-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=1/first,4,1,1,1,1,1,1,1 2 1 2
+base-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=1/repeat,1,0,0,0,0,0,1,1
+base-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=2/first,7,1,1,1,1,1,2,1 2 1 2 2 1 1
+base-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=2/repeat,4,0,0,0,0,0,2,1 2 1 1
+base-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=3/first,13,3,2,3,3,3,3,1 2 1 2 2 1 1 3 3 4 5 2 1
+base-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=3/repeat,7,1,0,1,1,1,3,1 2 1 1 3 2 1
+base-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=5/first,18,3,2,3,3,3,5,1 2 1 2 2 1 1 3 3 4 5 2 1 4 3 1 5 4
+base-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=5/repeat,12,1,0,1,1,1,5,1 2 1 1 3 2 1 4 3 1 5 4
+p1-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=1/first,4,1,1,1,1,1,1,1 2 1 2
+p1-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=1/repeat,1,0,0,0,0,0,1,1
+p1-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=2/first,7,1,1,1,1,1,2,1 2 1 2 2 1 1
+p1-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=2/repeat,4,0,0,0,0,0,2,1 2 1 1
+p1-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=3/first,13,2,2,1,1,2,3,1 2 1 2 2 1 1 3 3 4 5 2 1
+p1-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=3/repeat,7,0,0,0,0,0,3,1 2 1 1 3 2 1
+p1-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=5/first,18,2,2,1,1,2,5,1 2 1 2 2 1 1 3 3 4 5 2 1 4 3 1 5 4
+p1-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=5/repeat,12,0,0,0,0,0,5,1 2 1 1 3 2 1 4 3 1 5 4
+p2-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=1/first,4,1,1,1,1,1,1,1 2 1 2
+p2-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=1/repeat,1,0,0,0,0,0,1,1
+p2-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=2/first,5,1,1,1,1,1,1,1 2 1 2 2
+p2-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=2/repeat,2,0,0,0,0,0,1,1 2
+p2-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=3/first,9,2,2,1,1,2,1,1 2 1 2 2 3 3 4 5
+p2-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=3/repeat,3,0,0,0,0,0,1,1 2 3
+p2-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=5/first,11,2,2,1,1,2,1,1 2 1 2 2 3 3 4 5 4 5
+p2-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/stream/heights=5/repeat,5,0,0,0,0,0,1,1 2 3 4 5

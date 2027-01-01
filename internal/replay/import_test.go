@@ -16,7 +16,8 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
-	"github.com/metisl2/metis/internal/l1sync"
+	"github.com/metisl2/metis/internal/publication"
+	"github.com/metisl2/metis/internal/testarchive"
 	metisnode "github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/snapshot"
@@ -138,8 +139,8 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 		t.Fatal(err)
 	}
 	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-	pub := l1sync.SettlementPublication{Accepted: record, AcceptedID: trust.AcceptedID}
-	if _, through, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, true); err != nil || through != record.H {
+	pub := publication.Settlement{Accepted: record, AcceptedID: trust.AcceptedID}
+	if _, through, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, true); err != nil || through != record.H {
 		t.Fatalf("matching checkpoint: H%d, %v", through, err)
 	}
 	stale := replayCheckpoint{AcceptedID: trust.AcceptedID, Head: stage.node.Head()}
@@ -147,10 +148,10 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	if err := saveReplayCheckpoint(filepath.Dir(cursor), cursor, stale); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("stale cursor must fail without a halt: %v", err)
 	}
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, true); err != nil {
+	if _, _, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, true); err != nil {
 		t.Fatal(err)
 	}
 	// Model the output of the finality verifier. A different Settlement
@@ -161,13 +162,22 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	other := trust.Route.Instance
 	other[0] ^= 1
 	pub.AcceptedID = id(other)
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("different instance must fail without a halt: %v", err)
 	}
 	pub.Accepted.ProofConfigHash[0] ^= 1
 	pub.AcceptedID = id(trust.Route.Instance)
-	if _, _, err := resumeReplay(stage.node, cursor, []l1sync.SettlementPublication{pub}, false); !errors.Is(err, consensus.ErrSafetyHalt) {
-		t.Fatalf("same state, conflicting AcceptedID: %v", err)
+	if _, _, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
+		t.Fatalf("a recomputed ID lacks an authenticated publication: %v", err)
+	}
+	// Exercise the durable handoff of a verified contradiction independently
+	// from the synthetic statement rejected above.
+	raw, err := json.Marshal([2]common.Hash{trust.AcceptedID, pub.AcceptedID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.node.HaltSettlement(raw); !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal(err)
 	}
 	if err := stage.close(); err != nil {
 		t.Fatal(err)
@@ -175,10 +185,49 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	if err := checkConflict(dst); !errors.Is(err, consensus.ErrSafetyHalt) {
 		t.Fatalf("lost replay halt: %v", err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dst, storage.ReplayConflictFile))
+	raw, err = os.ReadFile(filepath.Join(dst, storage.ReplayConflictFile))
 	if err != nil || !bytes.Contains(raw, []byte(trust.AcceptedID.Hex())) || !bytes.Contains(raw, []byte(pub.AcceptedID.Hex())) {
 		t.Fatalf("missing conflict identities: %s, %v", raw, err)
 	}
 }
 
 var v1Schedule, _ = protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+
+func TestFinalizedConflictBeforeBlobRetrieval(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	testarchive.Extract(t, "../noderun/testdata/settlement-conflict.tar.gz", dir)
+	img, err := genesis.BuildApproved(filepath.Join(dir, "source"), "../../contracts/out")
+	check(err)
+	history, dst := filepath.Join(dir, "history"), t.TempDir()
+	before, err := Signed(ctx, img, dst, history, history, 5, false, nil)
+	check(err)
+	evidence := filepath.Join(dir, "publication-evidence-next")
+	index, err := jsonfile.Read[publication.Index](filepath.Join(evidence, "publications.json"))
+	check(err)
+	groups, err := publication.VerifyFinalized(ctx, img, filepath.Join(dir, "route.json"), evidence, 5, index.AcceptedID, publication.ExactEndpoint)
+	check(err)
+	if len(groups) != 2 || groups[1].Accepted.BlockAnchor != before.BlockAnchor() {
+		t.Fatal("matching H5 required")
+	}
+	// No DA cursor or Blob source exists. H3 already contradicts the live prefix.
+	var out bytes.Buffer
+	err = Finalized(ctx, &out, img, dst, history, "", true, groups, BlobSources{})
+	if !errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Errorf("missing H3 halt: %v", err)
+	}
+	n, err := metisnode.OpenNode(dst, img)
+	check(err)
+	defer func() { _ = n.Close() }()
+	h3, err := n.Records().InstalledHeadAt(3)
+	check(err)
+	if h3.ConsensusRoot == groups[0].Accepted.ConsensusRoot || !n.Halted() || n.Head() != before {
+		t.Fatal("lost the H3 conflict or replaced H5")
+	}
+}

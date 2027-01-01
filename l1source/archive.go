@@ -259,6 +259,32 @@ func (a *Archive) storeWitness(parent, child common.Hash, h *History, v candidat
 	return a.commit(b)
 }
 
+// LatestWitness reads the newest verified sibling without recording any
+// conflict. A downloader must first hand the evidence to the live node.
+func (a *Archive) LatestWitness(parent common.Hash) (*History, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.latestWitness(parent, common.Hash{})
+}
+
+func (a *Archive) latestWitness(parent, exclude common.Hash) (*History, error) {
+	// A verified newest sibling covers the older finalized endpoints.
+	prefix := append([]byte(candidateMetaPrefix), parent[:]...)
+	latest, ok, err := a.candidateBefore(prefix, exclude, time.Time{})
+	if err != nil || !ok {
+		return nil, err
+	}
+	old, found, err := a.witness(parent, latest.root)
+	if err != nil || !found {
+		return nil, errors.Join(err, errors.New("missing indexed L1 candidate"))
+	}
+	var previous History
+	if err = json.Unmarshal(old.Raw, &previous); err != nil {
+		return nil, err
+	}
+	return &previous, nil
+}
+
 // CheckReplayWitness compares an independently verified replay witness with
 // the rolling evidence for the same parent before the record is installed.
 func (a *Archive) CheckReplayWitness(parent, child common.Hash, h *History) error {
@@ -271,21 +297,11 @@ func (a *Archive) checkSibling(parent, child common.Hash, h *History) error {
 	if err := a.CheckActive(); err != nil {
 		return err
 	}
-	// A verified newest sibling covers the older finalized endpoints.
-	prefix := append([]byte(candidateMetaPrefix), parent[:]...)
-	latest, ok, err := a.candidateBefore(prefix, child, time.Time{})
-	if err != nil || !ok {
+	previous, err := a.latestWitness(parent, child)
+	if err != nil || previous == nil {
 		return err
 	}
-	old, found, err := a.witness(parent, latest.root)
-	if err != nil || !found {
-		return errors.Join(err, errors.New("missing indexed L1 candidate"))
-	}
-	var previous History
-	if err = json.Unmarshal(old.Raw, &previous); err != nil {
-		return err
-	}
-	_, err = h.CompareInterval(&previous)
+	_, err = h.CompareInterval(previous)
 	if !errors.Is(err, ErrFinalityConflict) {
 		return err
 	}

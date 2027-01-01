@@ -59,6 +59,12 @@ func (n *View) OpenExecutionPublication(block *types.Header) (*protocol.SourcePu
 	if err != nil {
 		return nil, nil, err
 	}
+	return n.OpenPublicationPlan(root)
+}
+
+// OpenPublicationPlan opens the specified L1 input. The caller must
+// independently bind the plan to a checkpoint or an authenticated producer.
+func (n *View) OpenPublicationPlan(root common.Hash) (*protocol.SourcePublication, []byte, error) {
 	raw, err := n.image.ReadAnchorInput(n.cl, root)
 	if err != nil {
 		return nil, nil, err
