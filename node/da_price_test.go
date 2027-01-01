@@ -36,6 +36,10 @@ import (
 	"github.com/metisl2/metis/storage"
 )
 
+func (n *Node) daPrice() uint64 {
+	return n.round().DAPrice()
+}
+
 type priceStep struct {
 	Signed     hexutil.Bytes
 	WrongPrice hexutil.Bytes `json:",omitempty"`
@@ -226,6 +230,8 @@ func TestHistoricalDAPrice(t *testing.T) {
 	if f.n.Head() != f.replica.Head() {
 		t.Fatal("replay heads differ")
 	}
+	checkStoredPriceReceipts(t, "signed", f.n)
+	checkStoredPriceReceipts(t, "DA", f.replica)
 	data, err := json.Marshal(batches)
 	if err != nil {
 		t.Fatal(err)
@@ -253,6 +259,25 @@ func TestHistoricalDAPrice(t *testing.T) {
 		price, err := storage.NewExecution(f.n.el, f.n.cl).BlockDAPrice(header.Hash())
 		if err != nil || price != map[uint64]uint64{80: 35499, 81: 13941}[e] {
 			t.Fatal("rebuild", e, price, err)
+		}
+	}
+}
+
+func checkStoredPriceReceipts(t *testing.T, installation string, n *Node) {
+	t.Helper()
+	// Each stored receipt is [success, cumulative gas, empty logs]. Encode
+	// the known 335,015 and 670,030 gas totals independently of geth.
+	for _, tc := range []struct {
+		e    uint64
+		want []byte
+	}{
+		{80, hexutil.MustDecode("0xcec60183051ca7c0c601830a394ec0")},
+		{81, hexutil.MustDecode("0xc7c60183051ca7c0")},
+	} {
+		hash := rawdb.ReadCanonicalHash(n.el, tc.e)
+		got := rawdb.ReadReceiptsRLP(n.el, hash, tc.e)
+		if !bytes.Equal(got, tc.want) {
+			t.Errorf("%s E%d stored receipt RLP %x, want %x", installation, tc.e, got, tc.want)
 		}
 	}
 }

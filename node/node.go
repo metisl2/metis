@@ -964,10 +964,6 @@ func (n *Node) restoreHead() error {
 	return nil
 }
 
-func (n *installer) daPrice() uint64 {
-	return n.round().DAPrice()
-}
-
 func (n *Node) frozenExecution() execution.NormalContext {
 	return n.round().FrozenExecution()
 }
