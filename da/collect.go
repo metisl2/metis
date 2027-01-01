@@ -29,10 +29,13 @@ type CollectionPolicy struct {
 	InstalledHead func(context.Context, uint64) (protocol.Head, error)
 	// WatchTail arms a wake-up only for a complete local candidate.
 	WatchTail func(uint64)
+	// ReadFirst applies admission limits to retries before the first durable
+	// record. Without it, the regular source supplies all new records.
+	ReadFirst func(context.Context, uint64) ([]byte, error)
 	// CheckCapacity gates a fresh read and each new admission after preflight.
 	// Reusing a frozen task and replaying durable inputs consume no new slot.
 	CheckCapacity func(ctx context.Context, first bool) error
-	// ReadInstalled probes a reusable batch tail without waiting for future records.
+	// ReadInstalled probes tails and repairs optional batches without waiting.
 	// A nil record with no error means the height is unavailable.
 	ReadInstalled func(context.Context, uint64) ([]byte, error)
 }
@@ -107,11 +110,11 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 	if err != nil {
 		return Prepared{}, err
 	}
-	var preferred *Prepared
+	search := frozenSearch{archive: a, schedule: schedule, policy: policy, required: load}
 	if selected {
-		preferred = &current
+		search.selected = &current
 	}
-	choice, err := a.chooseFrozen(ctx, &active, schedule, policy, load, preferred)
+	choice, err := search.choose(ctx, &active)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -124,7 +127,7 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		}
 		active = collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
 		if !reuseCurrent {
-			choice, err = a.chooseFrozen(ctx, &active, schedule, policy, load, preferred)
+			choice, err = search.choose(ctx, &active)
 			if err != nil {
 				return Prepared{}, err
 			}
@@ -238,7 +241,6 @@ func (batch *batchStream) finish(parent protocol.Head, end uint64) (BatchManifes
 	return m, nil
 }
 
-// Check even a selection reached after a gap against the source's current tail.
 func (a *Archive) pendingCollection() (collection, error) {
 	var pending collection
 	ok, err := a.db.Has([]byte(activeKey))
@@ -530,7 +532,11 @@ func (active *collection) canAdmit(ctx context.Context, policy CollectionPolicy)
 func (batch *batchStream) collect(ctx context.Context, a *Archive, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
 	for h := active.Parent.H + 1; ; h++ {
 		recorded := h <= active.End
-		raw, err := active.read(ctx, a, h, load)
+		read := load
+		if active.First.IsZero() && policy.ReadFirst != nil {
+			read = policy.ReadFirst
+		}
+		raw, err := active.read(ctx, a, h, read)
 		if err != nil || raw == nil {
 			return err
 		}

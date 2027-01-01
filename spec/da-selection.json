@@ -5,7 +5,7 @@
     "status": {"404": "future height", "503": "temporarily unavailable", "410": "signed material durably retired"}
   },
   "admission": {
-    "backlog": "before the first fresh read and again at first admission, after checking reusable work",
+    "backlog": "before each attempt to read the first fresh record and again at first admission, after checking reusable work",
     "disk": "known free bytes above watermark before each new record",
     "deadline": "persisted first admission plus MaxCollectDuration, including source and disk waits"
   },
@@ -14,6 +14,8 @@
     "requires": ["same complete parent", "within through", "installed tail", "all durable replay inputs", "frozen pins"],
     "priority": ["target selection", "intact candidate", "exact repair"],
     "offlineRange": "at an unselected fork without a pending collection maximize reachable installed H through complete tasks within through, then prefer longer first task and lower BatchID",
+    "damagedSelection": "stop the path at its parent, preserve the selection, and report the error if collection reaches that cursor. Storage errors stop planning immediately",
+    "offlineRepair": "skip optional candidates missing signed inputs. Required reads and other source errors still fail",
     "singleTask": "stop at the first eligible task without inspecting a suffix",
     "futureSelectedTail": "retain target selection and separately seal any due prefix with custody",
     "watch": "nearest complete future tail before optional signed repair",

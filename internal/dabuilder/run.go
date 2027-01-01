@@ -210,7 +210,15 @@ func (s *collectionSource) optional(ctx context.Context, height uint64) ([]byte,
 	return raw, err
 }
 
+func (s *collectionSource) first(ctx context.Context, height uint64) ([]byte, error) {
+	return s.wait(ctx, height, true)
+}
+
 func (s *collectionSource) next(ctx context.Context, height uint64) ([]byte, error) {
+	return s.wait(ctx, height, false)
+}
+
+func (s *collectionSource) wait(ctx context.Context, height uint64, first bool) ([]byte, error) {
 	for {
 		raw, err := s.signed(ctx, height)
 		switch {
@@ -231,6 +239,11 @@ func (s *collectionSource) next(ctx context.Context, height uint64) ([]byte, err
 		case <-ctx.Done():
 			return nil, context.Cause(ctx)
 		case <-time.After(readRetryInterval):
+		}
+		// An idle read reserves no slot. A rollback can withdraw Published
+		// credit while we wait. Existing collections and repairs keep going.
+		if first && !s.capacity.hasSlot() {
+			return nil, errCollectionPaused
 		}
 	}
 }
@@ -270,7 +283,11 @@ func (c *Capacity) beforeRecord(ctx context.Context, first bool) error {
 }
 
 func (c *Capacity) canStart() bool {
-	return c.space() && (c.MaxPendingBatches == 0 || c.live.Pending() < c.MaxPendingBatches)
+	return c.space() && c.hasSlot()
+}
+
+func (c *Capacity) hasSlot() bool {
+	return c == nil || c.MaxPendingBatches == 0 || c.live.Pending() < c.MaxPendingBatches
 }
 
 func (c *Capacity) space() bool {
@@ -542,7 +559,7 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	policy := da.CollectionPolicy{
 		Through: math.MaxUint64, MaxWait: duration, Compress: true,
 		InstalledHead: source.probe, WatchTail: source.missing.Store,
-		CheckCapacity: src.capacity.beforeRecord, ReadInstalled: source.optional,
+		CheckCapacity: src.capacity.beforeRecord, ReadFirst: source.first, ReadInstalled: source.optional,
 	}
 	_, err := a.Collect(collecting, head, target, src.schedule, policy, source.next)
 	stop(nil)

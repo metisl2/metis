@@ -54,6 +54,17 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 
 func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule protocol.Schedule, anchor protocol.Head, target da.SettlementTarget, policy da.CollectionPolicy, installed func(uint64) (protocol.Head, error), next bool) error {
 	policy.InstalledHead = func(_ context.Context, h uint64) (protocol.Head, error) { return installed(h) }
+	// A proof-backed height may lack its original signatures. Only an
+	// optional repair can skip it. Fresh reads and selected retries must
+	// preserve the source's height-specific diagnostic.
+	required := policy.ReadInstalled
+	policy.ReadInstalled = func(ctx context.Context, h uint64) ([]byte, error) {
+		raw, err := required(ctx, h)
+		if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
+			return nil, nil
+		}
+		return raw, err
+	}
 	parent, first, err := a.ResumeRange(ctx, anchor, target, schedule, installed, policy, next)
 	if err != nil {
 		return err
@@ -82,7 +93,7 @@ func buildRange(ctx context.Context, out io.Writer, a *da.Archive, schedule prot
 			}
 			continue
 		}
-		p, err := a.Collect(ctx, parent, target, schedule, policy, policy.ReadInstalled)
+		p, err := a.Collect(ctx, parent, target, schedule, policy, required)
 		if err != nil {
 			return err
 		}

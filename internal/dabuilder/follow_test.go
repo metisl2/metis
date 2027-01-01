@@ -280,8 +280,6 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	src := commitSource{url: source.URL, schedule: schedule}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
 	parent, target := rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}
 	pairRecord := func(_ context.Context, h uint64) ([]byte, error) {
 		if h == 1 {
@@ -296,7 +294,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			t.Fatal(err)
 		}
 		policy := da.CollectionPolicy{Through: 2, MaxWait: time.Minute}
-		original, err := store.Collect(ctx, parent, target, schedule, policy, pairRecord)
+		original, err := store.Collect(t.Context(), parent, target, schedule, policy, pairRecord)
 		if err != nil || original.Manifest.EndHeight != 2 {
 			t.Fatal("missing original H1-H2", err)
 		}
@@ -312,6 +310,8 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			}
 			defer func() { _ = store.Close() }()
 			route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return target, parent, nil }
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
 			err = collectWhileCurrent(ctx, store, src, 100*time.Millisecond, parent, target, parent, route)
 			page, readErr := store.List(0)
 			if readErr != nil || len(page.IDs) != want {
@@ -346,13 +346,16 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	if err != nil || len(page.IDs) != 0 {
 		t.Fatal("empty batch published", page, err)
 	}
-	p, err := a.Collect(ctx, rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}, schedule, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.collection().next)
+	deadlineCheck, cancel := context.WithTimeout(t.Context(), time.Minute)
+	p, err := a.Collect(deadlineCheck, parent, target, schedule, da.CollectionPolicy{Through: 2, MaxWait: 50 * time.Millisecond}, src.collection().next)
+	cancel()
 	if err != nil || p.Manifest.EndHeight != 1 || p.FinalizationStartedAt.Before(p.CollectionStartedAt.Add(50*time.Millisecond)) {
 		t.Fatal("missed independent deadline", p.Manifest.EndHeight, err)
 	}
 
 	for _, status := range []int{http.StatusServiceUnavailable, http.StatusGone} {
 		t.Run("source catches up without signatures/"+http.StatusText(status), func(t *testing.T) {
+			ctx := t.Context()
 			var signed, headersAfterGap atomic.Int32
 			headers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/committed/0" {
@@ -405,6 +408,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	}
 
 	t.Run("blocked header recheck honors deadline", func(t *testing.T) {
+		ctx := t.Context()
 		store, original := frozenPair(t, t.TempDir())
 		defer func() { _ = store.Close() }()
 		var unavailable, blocked atomic.Bool
@@ -687,6 +691,8 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	for i, name := range []string{"wrong execution number", "wrong execution root", "missing execution header", "substituted execution header"} {
 		t.Run(name, func(t *testing.T) {
 			contradiction.Store(int32(i + 1))
+			ctx, cancel := context.WithTimeout(t.Context(), probeTimeout)
+			defer cancel()
 			if _, _, err := src.read(ctx, 1); err == nil || preparedapi.TemporarilyUnavailable(err) != (i == 2) {
 				t.Fatal("unexpected committed source error", err)
 			}
@@ -1094,6 +1100,35 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 			t.Fatalf("covered H%d, signed reads %d, health %+v: %v", covered.H, signed.Load(), live.Health(), e)
 		}
 	})
+	for _, status := range []int{http.StatusNotFound, http.StatusServiceUnavailable} {
+		t.Run("first retry/"+http.StatusText(status), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			live.Progress(page.Cursor)
+			limits := &Capacity{MaxPendingBatches: 1, live: live, dir: t.TempDir()}
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) > 1 {
+					http.Error(w, "unexpected read at capacity", http.StatusInternalServerError)
+					return
+				}
+				// A branch change withdraws Published credit before the first
+				// successful read. No slot has been reserved for this retry.
+				live.Progress(preparedapi.Cursor{})
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			src := newLiveSource(srv.URL, v1Schedule, limits)
+			err := collectWhileCurrent(ctx, a, src, time.Minute, b.head, b.start.Target, b.accepted, b.probe)
+			if err != nil || calls.Load() != 1 || !live.Health().BacklogPaused {
+				t.Fatal("retried first record at capacity", calls.Load(), live.Health(), err)
+			}
+			deadline, _, err := a.SealExpiredCollection(ctx, v1Schedule)
+			if err != nil || !deadline.IsZero() {
+				t.Fatal("started collection during pause", deadline, err)
+			}
+		})
+	}
 	for _, reason := range []string{"backlog", "disk"} {
 		t.Run(reason, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)

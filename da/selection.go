@@ -20,8 +20,17 @@ var ErrSelectedTailPending = errors.New("selected batch awaits installed tail")
 
 var errPrefixMismatch = errors.New("candidate differs from durable collection")
 
-// Never let an optional repair change which task this target already owns.
-func (a *Archive) chooseFrozen(ctx context.Context, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), current *Prepared) (*Prepared, error) {
+// A search keeps the target's selection and required source fixed, even
+// when a deadline forces a second pass after sealing the durable prefix.
+type frozenSearch struct {
+	archive  *Archive
+	schedule protocol.Schedule
+	policy   CollectionPolicy
+	required func(context.Context, uint64) ([]byte, error)
+	selected *Prepared
+}
+
+func (s *frozenSearch) choose(ctx context.Context, active *collection) (*Prepared, error) {
 	if active.expired() {
 		return nil, nil
 	}
@@ -31,7 +40,7 @@ func (a *Archive) chooseFrozen(ctx context.Context, active *collection, schedule
 		probe, cancel = context.WithDeadline(ctx, active.Deadline)
 		defer cancel()
 	}
-	choice, err := a.findFrozen(probe, active, schedule, policy, load, current)
+	choice, err := s.find(probe, active)
 	if active.expired() && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
 		return nil, ctx.Err()
 	}
@@ -41,14 +50,14 @@ func (a *Archive) chooseFrozen(ctx context.Context, active *collection, schedule
 	return choice, ctx.Err()
 }
 
-func (a *Archive) findFrozen(ctx context.Context, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error), current *Prepared) (*Prepared, error) {
-	selected := current
+func (s *frozenSearch) find(ctx context.Context, active *collection) (*Prepared, error) {
+	current := s.selected
 	if current != nil {
-		if err := a.checkWitnessOpen(current.ID); err != nil {
+		if err := s.archive.checkWitnessOpen(current.ID); err != nil {
 			return nil, fmt.Errorf("selected batch %s: %w. Check the settlement target and Accepted anchor", current.ID, err)
 		}
 		// Selected retries are strict, even if repair needs signatures.
-		ok, future, err := policy.tail(ctx, *current, load)
+		ok, future, err := s.policy.tail(ctx, *current, s.required)
 		if err != nil {
 			return nil, err
 		}
@@ -59,38 +68,16 @@ func (a *Archive) findFrozen(ctx context.Context, active *collection, schedule p
 			current = nil
 		}
 	}
-	if policy.InstalledHead == nil && policy.ReadInstalled == nil {
+	if s.policy.InstalledHead == nil && s.policy.ReadInstalled == nil {
 		return nil, nil
 	}
-	var pending, repairs []Prepared
-	if current != nil && policy.WatchTail != nil && current.Manifest.EndHeight >= active.End && current.Manifest.EndHeight <= policy.Through {
-		pending = append(pending, *current)
-	}
-	alternative, err := a.alternative(ctx, *active, schedule, policy, selected, &pending, &repairs)
+	alternative, watch, err := s.alternative(ctx, *active, current)
 	if err != nil {
 		return nil, err
 	}
-	// Look for the nearest complete future tail before the final selected
-	// probe. Checking KZG and the pins may itself outlast upstream catch-up.
-	var watch uint64
-	if alternative == nil {
-		watch, err = a.nearestCompleteTail(ctx, *active, schedule, pending)
-		if err != nil {
-			return nil, err
-		}
-		// Arm the independent Header probe before a repair can block on
-		// retired or unavailable signed inputs. The selected tail is
-		// checked again below even if a repair made another task usable.
-		if watch != 0 {
-			policy.WatchTail(watch)
-		}
-		alternative, err = a.repairAlternative(ctx, *active, schedule, policy.ReadInstalled, repairs)
-		if err != nil {
-			return nil, err
-		}
-	}
+	// Verification and optional repairs can outlast source catch-up.
 	if current != nil {
-		ok, future, err := policy.tail(ctx, *current, load)
+		ok, future, err := s.policy.tail(ctx, *current, s.required)
 		if err != nil {
 			return nil, err
 		}
@@ -101,19 +88,19 @@ func (a *Archive) findFrozen(ctx context.Context, active *collection, schedule p
 		// shorter freeze may acquire custody but cannot take this slot.
 		active.keepSelection = future
 		if !future && watch == current.Manifest.EndHeight {
-			policy.WatchTail(0)
+			s.policy.WatchTail(0)
 		}
 	}
 	return alternative, nil
 }
 
-func (a *Archive) nearestCompleteTail(ctx context.Context, active collection, schedule protocol.Schedule, pending []Prepared) (uint64, error) {
+func (s *frozenSearch) nearestCompleteTail(ctx context.Context, active collection, pending []Prepared) (uint64, error) {
 	slices.SortFunc(pending, func(a, b Prepared) int { return cmp.Compare(a.Manifest.EndHeight, b.Manifest.EndHeight) })
 	for _, p := range pending {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		err := a.verifyCandidate(p, schedule, active)
+		err := s.archive.verifyCandidate(p, s.schedule, active)
 		if err == nil {
 			return p.Manifest.EndHeight, nil
 		}
@@ -172,44 +159,59 @@ func (a *Archive) candidates(ctx context.Context, active collection, through uin
 	}
 }
 
-func (a *Archive) alternative(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, current *Prepared, pending, repairs *[]Prepared) (*Prepared, error) {
-	for p, err := range a.candidates(ctx, active, policy.Through, current) {
+func (s *frozenSearch) alternative(ctx context.Context, active collection, futureSelection *Prepared) (*Prepared, uint64, error) {
+	var pending, repairs []Prepared
+	policy := s.policy
+	if p := futureSelection; p != nil && policy.WatchTail != nil && p.Manifest.EndHeight >= active.End && p.Manifest.EndHeight <= policy.Through {
+		pending = append(pending, *p)
+	}
+	for p, err := range s.archive.candidates(ctx, active, policy.Through, s.selected) {
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		ok, future, err := policy.tail(ctx, p, policy.ReadInstalled)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if !ok {
 			if future && policy.WatchTail != nil {
-				*pending = append(*pending, p)
+				pending = append(pending, p)
 			}
 			continue
 		}
-		err = a.verifyCandidate(p, schedule, active)
+		err = s.archive.verifyCandidate(p, s.schedule, active)
 		switch {
 		case err == nil:
-			return &p, nil
+			return &p, 0, nil
 		case errors.Is(err, errUnusableArtifact) && policy.ReadInstalled != nil:
-			*repairs = append(*repairs, p)
+			repairs = append(repairs, p)
 		case unusableCandidate(err):
 		default:
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return nil, nil
+	// Arm the independent Header probe before a repair can block on
+	// unavailable signed inputs.
+	watch, err := s.nearestCompleteTail(ctx, active, pending)
+	if err != nil {
+		return nil, 0, err
+	}
+	if watch != 0 {
+		policy.WatchTail(watch)
+	}
+	p, err := s.repairAlternative(ctx, active, repairs)
+	return p, watch, err
 }
 
 // Do not read any signed records until all complete candidates are exhausted.
-func (a *Archive) repairAlternative(ctx context.Context, active collection, schedule protocol.Schedule, load func(context.Context, uint64) ([]byte, error), repairs []Prepared) (*Prepared, error) {
+func (s *frozenSearch) repairAlternative(ctx context.Context, active collection, repairs []Prepared) (*Prepared, error) {
 	for _, p := range repairs {
-		err := a.repair(ctx, p, schedule, load)
-		if a.handoffErr != nil {
-			return nil, a.handoffErr
+		err := s.archive.repair(ctx, p, s.schedule, s.policy.ReadInstalled)
+		if s.archive.handoffErr != nil {
+			return nil, s.archive.handoffErr
 		}
 		if err == nil && !active.First.IsZero() {
-			err = a.verifyCandidate(p, schedule, active)
+			err = s.archive.verifyCandidate(p, s.schedule, active)
 		}
 		if unusableCandidate(err) {
 			continue
@@ -291,6 +293,11 @@ func (a *Archive) SelectFrozenChain(ctx context.Context, parent protocol.Head, t
 		}
 		v := graph[h]
 		selected, ok, err := a.selected(v.head, taskSlot(h+1, target))
+		// Damaged selection metadata ends just this path. Preserve the
+		// slot and report the error if collection reaches that cursor.
+		if i != 0 && errors.Is(err, errUnusableArtifact) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
