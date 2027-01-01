@@ -48,6 +48,12 @@ func New(records Records, chain execution.Chain, history Backend, native *state.
 	return &View{Records: records, Chain: chain, backend: history, native: native, el: el, base: base, logIndex: index}
 }
 
+// WithContext scopes historical evidence checks to the calling request.
+func (v View) WithContext(ctx context.Context) *View {
+	v.Records = v.Records.WithContext(ctx)
+	return &v
+}
+
 func (v *View) PublicKey(key protocol.KeyRecord) ([]byte, error) {
 	return v.backend.PublicKey(key)
 }
