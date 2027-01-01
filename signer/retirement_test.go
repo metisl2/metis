@@ -84,6 +84,24 @@ func TestSigningRetirementRestart(t *testing.T) {
 	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body == nil {
 		t.Fatal("failed retirement erased intent", err)
 	}
+	withdrawn := errors.New("retirement authorization withdrawn")
+	approved := true
+	loadThenWithdraw := func(h uint64) (protocol.ReplayRecord, error) {
+		approved = false
+		return load(h)
+	}
+	authorize := func(v signer.SigningRetirement) error {
+		if !approved {
+			return withdrawn
+		}
+		return verify(v)
+	}
+	if err := s.ReconcileBatch(1, a, loadThenWithdraw, authorize, true); !errors.Is(err, withdrawn) || s.RetiredThrough() != 0 {
+		t.Fatal("retirement lost authorization while matching duties", err)
+	}
+	if body, _, err := s.Intent(h, protocol.OpenSigning, signed.Open.Attempt); err != nil || body == nil {
+		t.Fatal("withdrawn approval erased active duties", err)
+	}
 	// Race a new bid revision against finality reconciliation while the
 	// retirement transaction owns the journal. It must never reach dispatch.
 	racing := losing
