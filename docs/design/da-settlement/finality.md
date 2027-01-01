@@ -142,6 +142,8 @@ An authenticated `RangeAccepted` receipt gives the indexed AcceptedID and BatchC
 
 Resolve registration and complete publication separately for **every** listed Batch. Check the exact order and height, time and parent links from the preceding endpoint. Never fetch a Blob by BatchCommitment. For Safe, replay in a temporary workspace, match the post-anchor and reconfirm the sampled common Safe block. For Finalized, verify the full requested prefix and all anchors before installation. Archive and P2P boundaries may split transport into smaller pieces. Staging or restarting that work confers no earlier finality, signature reclamation or trust in an intermediate height. Missing evidence leaves the whole affected range pending. Preserve contradictions with independently authenticated Metis history and enter SAFETY_HALT.
 
+For each [conditional Anchor](publication.md#35-conditional-l1anchor), compare the signed Plan with Published at the original parent. A failed CL-only attempt preserves that parent publication. Verify every UPDATE against native Ethereum History, including retries. A previously verified observation for the same parent and Plan can satisfy that check. The public Anchor bytes and the private Published opening authenticate different inputs. Neither can replace History in Safe or Finalized replay.
+
 ## 14. Archive, Snapshot, and Recovery
 
 ### 14.1 Long-term recoverability

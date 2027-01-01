@@ -334,6 +334,14 @@ Codec 1 projects the installed signed record to [compact bytes](design/da-settle
 
 Start with `make contracts-build` and `mkdir -p build`. Generate the reference bytes with `node spec/testvectors/scripts/compact.mjs > build/compact.json`. The generator uses native SSZ offsets, typed tree roots and the signed schedule history. It checks all 15 prefix lengths, 768 and 942 bytes for the two NONE layouts and the three scheduled streams. Check `da/compact.json` before updating `segment/`, `pair/`, `proven-stream.json`, the current and backlog ranges and `scheduled.json`. In `proven-stream.json`, `encodedBytes`, `compactExpandedBytes` and `expandedBytes` are L, Q and R respectively.
 
+#### Conditional Anchor fixtures
+
+Run `node spec/testvectors/scripts/anchor.mjs | cmp - spec/testvectors/da/anchor.json`. The generator reads the signed source archive and builds the Anchor SSZ, compact records, all 81 Segment and Batch partitions, and the H101–H106 retries independently. Run `node --test tools/da/manifest.test.mjs` to check the generator and the capacity and maximum-recovery layouts. Each entry keeps the compact length separate from its optional Anchor.
+
+After `make contracts-build`, run `METIS_OPENINGS_EXPORT="$PWD/build/openings" go test -count=1 -timeout=45m ./node -run '^TestPublishedOpenings$'`. Compare `build/openings/published-openings.json` with `spec/testvectors/da/published-openings.json` by parent ConsensusRoot. The test replays native histories, including the capacity parents, and opens the Accepted fixture’s original Genesis. Compare the source network and commitments before refreshing a deployment-bound opening. Preserve signed records, full INVALID_PAYLOAD inputs and accepted carrier identities. Include the ordered private opening array in the corresponding proof input JSON.
+
+The Safe and snapshot gates use two authenticated Ethereum advances. H1 publishes A. H2 and H3 attempt B without publishing it. H4 publishes B and H5 inherits B. Use the same verified A-to-B History for retries when preparing a snapshot suffix. The scripts check both recovery with that evidence and refusal without it. Run `bash tools/da/indexed-live.sh` for five one-height Batches, then `bash tools/da/indexed-offline.sh "$RUN"` with its printed directory to check missing, corrupt and repaired archived Blobs after shutdown.
+
 #### Scheduled replay in both builds
 
 Generate a candidate with `METIS_COMPACT_EXPORT="$PWD/build" go test -count=1 ./node -run '^TestScheduledHubBacklog$'`. Compare `build/scheduled.json` with the three independent streams in `build/compact.json` and check the Manifests, BatchIDs, versioned hashes and prefixes. After review, run the ordinary Go test without the export variable. Run each Rust filter once per build. Require one executed test each time. The default build verifies V1 and observes rejection of unsupported V2. Only the isolated debug build can process all five heights with the synthetic V2/V3 rules.
@@ -433,7 +441,7 @@ To refresh after a reviewed archive change, set `METIS_REPLAY_PROOF_INPUTS` to a
 
 #### Measure Codec 1
 
-Use Python 3.10 or later with assertions enabled, `/usr/bin/time`, identical toolchains and each checkout’s locked dependencies. The [driver](../tools/da/benchcodec/run.py) compiles temporary tests in each tree and removes their sources after compilation. Use clean trees, a fresh output directory and the same baseline signed histories for both implementations. Reserve both trees for the measurement. Run one implementation at a time and keep unrelated work off the measurement host for timing comparisons.
+Use Python 3.10 or later with assertions enabled, `/usr/bin/time`, identical toolchains and each checkout’s locked dependencies. The [driver](../tools/da/benchcodec/run.py) builds Go tests through an overlay and removes the temporary Rust test after compilation. To check the current adapters without measuring, run `python3 tools/da/benchcodec/run.py --check go` and `python3 tools/da/benchcodec/run.py --check rust`. Use clean trees, a fresh output directory and the same baseline signed histories for both implementations. Reserve both trees for the measurement. Run one implementation at a time and keep unrelated work off the measurement host for timing comparisons.
 
 Run the driver from this checkout. It was added after the two measured revisions. To reproduce the historical comparison, leave both commits below pinned. To measure the latest implementation, change only `candidate_rev` to `working-tree` below. Use a fresh run directory and record any local changes. Keep each result with its own pair of revisions.
 

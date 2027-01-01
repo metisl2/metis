@@ -369,6 +369,40 @@ fn authority_files() -> anyhow::Result<()> {
 }
 
 #[test]
+fn published_schedule_and_successor() -> anyhow::Result<()> {
+    let auth = Authority::from_json(&decode_authority(include_bytes!(
+        "../../../spec/genesis/authority.json"
+    ))?)?;
+    let evidence: Value =
+        serde_json::from_str(include_str!("../../../spec/genesis/evidence.json"))?;
+    let published = auth.authenticate(&evidence)?;
+    auth.check_published_schedule(&published)?;
+
+    // The fixture's execution payload is at slot 15 under Beacon slot 16.
+    // Reopen the committed fields directly, without another evidence parse.
+    let mut wrong = published.clone();
+    wrong.slot = 15;
+    assert!(auth.check_published_schedule(&wrong).is_err());
+    wrong = published.clone();
+    wrong.time += 1;
+    assert!(auth.check_published_schedule(&wrong).is_err());
+    wrong = published.clone();
+    wrong.fork_version[0] ^= 1;
+    assert!(auth.check_published_schedule(&wrong).is_err());
+
+    // Isolate the State relation's ordering check from the History proof.
+    let history = serde_json::json!({ "Evidence": evidence });
+    for (slot, number, advances) in [(15, 0, true), (16, 0, false), (15, 1, false)] {
+        let mut parent = published.clone();
+        parent.slot = slot;
+        parent.number = number;
+        let next = Finality::External.successor(&auth, &parent, &history);
+        assert_eq!(next.is_ok(), advances, "slot {slot}, execution {number}");
+    }
+    Ok(())
+}
+
+#[test]
 fn external_finality() {
     let auth: Value =
         decode_authority(include_bytes!("../../../spec/genesis/authority.json")).unwrap();
