@@ -249,7 +249,7 @@ func BenchmarkStartupRotation(b *testing.B) {
 
 // Rotate a private generation using the deployment's checkpoint proof.
 // As in TestFinalizedStateRotation, supply the corresponding observer view.
-func rotateStartupFixture(b *testing.B, n *Node, root string, proof *publication.Evidence, anchor publication.Settlement, release int) {
+func rotateStartupFixture(b testing.TB, n *Node, root string, proof *publication.Evidence, anchor publication.Settlement, release int) {
 	b.Helper()
 	base, err := jsonfile.Read[chainsnapshot.Base](filepath.Join(root, "snapshot", "snapshot.json"))
 	if err != nil {

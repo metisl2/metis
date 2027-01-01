@@ -990,22 +990,9 @@ func (n *Node) restoreHead(ctx context.Context) error {
 	work.verifyInstalledFinality = view.verifyInstalledFinality
 	work.history = &view
 	work.ctx = ctx
-	// Rotation moves the execution anchor, not the retained history floor.
-	// Reopen the authorizations that replayTo will skip. An imported
-	// snapshot has no retained records at or below its original anchor.
-	base, _ := view.SnapshotHead()
-	if err := storage.WalkUnsignedHeights(ctx, n.cl, base.H, n.head.H, func(h uint64) error {
-		raw, err := work.storedReplay(h)
-		if err != nil {
-			return fmt.Errorf("restore height %d: %w", h, err)
-		}
-		if raw == nil {
-			return fmt.Errorf("missing replay authentication at height %d", h)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
+	// The state checkpoint authenticates the execution base. A suffix
+	// dependency still opens its complete range, including rows below
+	// the checkpoint. Other retained inputs are verified on first use.
 	if err = work.replayTo(ctx, published.H, func(r *protocol.ReplayRecord, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))

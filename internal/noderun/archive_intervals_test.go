@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/libp2p/go-libp2p/core/peer"
 
+	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
@@ -203,18 +204,55 @@ func (d archiveIntervals) checkRotation(t *testing.T) {
 			t.Fatal("unexpected signed record availability", h, err)
 		}
 	}
-	checkArchiveError(t, n.Close())
+	input, err := d.s.node.Records().InstalledReplay(1)
+	checkArchiveError(t, err)
+	checkArchiveError(t, n.CheckRecovered(ctx, 2, f.ID))
+	warm := n.History()
+	match, err := warm.Records().InstalledReplay(1)
+	if err != nil || !input.EqualInputs(&match) {
+		t.Fatal("approved H1 differs from signed source", err)
+	}
+	coverage, err := da.VerifyRecoveryPair(d.s.retention.SignatureArchives, f, func(a da.RecoveryArchive) (da.SettledManifests, error) {
+		return recoveryarchive.Verify(ctx, img, d.route, a.Root, f, d.s.node)
+	})
+	checkArchiveError(t, err)
 	t.Setenv("METIS_RECOVERY_APPROVAL", "")
+	if _, err := warm.Records().InstalledReplay(1); err == nil || n.Recovered(2, f.ID) || n.Halted() {
+		t.Fatal("warm history retained a withdrawn permission or halted", err)
+	}
+	checkArchiveError(t, n.Close())
 	pubs, err := publication.VerifyFinalized(ctx, img, d.route, d.evidence, 5, d.pubs[1].AcceptedID, publication.ExactEndpoint)
 	checkArchiveError(t, err)
 	if pubs[0].AllowsUnsigned() || pubs[1].AllowsUnsigned() {
 		t.Fatal("fixture still approved")
 	}
-	if n, err := node.OpenNode(dir, img); err == nil {
-		_ = n.Close()
-		t.Fatal("rotated unsigned history reopened without approval")
-	} else if !strings.Contains(err.Error(), "approved finalized publication") {
-		t.Fatal(err)
+	n, err = node.OpenNode(dir, img)
+	checkArchiveError(t, err)
+	if n.Head() != head || n.History().StateAnchor().H != 2 || n.Recovered(2, f.ID) || n.Halted() {
+		t.Fatal("withdrawal changed the checkpoint or authorized skipped history")
+	}
+	anchor, err := n.Records().InstalledHeadAt(2)
+	if err != nil || anchor.BlockAnchor() != f.Head {
+		t.Fatal("checkpoint lost its independent endpoint", err)
+	}
+	checkDeferredHistoryReaders(t, n)
+	if _, err := n.History().TransitionWitness(ctx, &input); err == nil || !strings.Contains(err.Error(), "approved finalized publication") {
+		t.Fatal("transition export did not enforce replay approval", err)
+	}
+	if _, err := da.InstalledSignatureJournal(ctx, 1, 2, 1, img.Schedule, n.Records()); err == nil {
+		t.Fatal("proof input accepted an unauthorized prefix")
+	}
+	checkRotationReleaseDenied(t, n, coverage)
+	checkArchiveError(t, n.Close())
+	err = node.WithOfflineRecords(dir, img, func(records chainview.Records) error {
+		_, err := records.InstalledReplay(1)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "approved finalized publication") {
+		t.Fatal("offline proof reader did not reject unauthorized H1", err)
+	}
+	if result, err := replay.Signed(ctx, img, dir, d.history, "", head.H, true, &head); err == nil || result != (protocol.Head{}) || errors.Is(err, consensus.ErrSafetyHalt) {
+		t.Fatal("signed resume skipped an unauthorized prefix or caused a false halt", result, err)
 	}
 	var out bytes.Buffer
 	if err := replay.Finalized(ctx, &out, img, dir, d.openings(t), "", true, pubs, blobs); err == nil || out.Len() != 0 || errors.Is(err, consensus.ErrSafetyHalt) {
@@ -235,13 +273,23 @@ func (d archiveIntervals) checkRotation(t *testing.T) {
 		d.installOfflineProof(t, n, 1)
 		checkArchiveError(t, n.Close())
 		t.Setenv("METIS_RECOVERY_APPROVAL", "")
-		if cold, err := node.OpenNode(dir, img); err == nil {
-			_ = cold.Close()
-			t.Fatal("partial independent coverage reopened an unapproved prefix")
-		} else if !strings.Contains(err.Error(), "approved finalized publication") {
-			t.Fatal(err)
+		cold, err := node.OpenNode(dir, img)
+		checkArchiveError(t, err)
+		one, err := cold.Records().InstalledReplay(1)
+		if err != nil || !input.EqualInputs(&one) {
+			t.Fatal("independent H1 evidence unavailable", err)
 		}
-		db, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", false)
+		if _, err := cold.Records().InstalledReplay(2); err == nil || !strings.Contains(err.Error(), "approved finalized publication") || cold.Recovered(2, f.ID) {
+			t.Fatal("partial coverage approved H2", err)
+		}
+		checkRotationReleaseDenied(t, cold, coverage)
+		checkArchiveError(t, cold.Close())
+
+		// Corrupt only this copy. The parent test still needs the original
+		// binding to exercise complete independent coverage.
+		damaged := t.TempDir()
+		checkArchiveError(t, os.CopyFS(damaged, os.DirFS(dir)))
+		db, err := pebble.New(filepath.Join(damaged, "genesis", "cl"), 16, 16, "", false)
 		checkArchiveError(t, err)
 		for _, key := range [][]byte{storage.SignatureReplayKey(2), storage.FinalizedReplayKey(2), storage.SignatureSidecarKey(2)} {
 			if ok, err := db.Has(key); ok || err != nil {
@@ -254,13 +302,57 @@ func (d archiveIntervals) checkRotation(t *testing.T) {
 		checkArchiveError(t, db.Delete(storage.AuthenticatedReplayKey(2)))
 		checkArchiveError(t, db.SyncKeyValue())
 		checkArchiveError(t, db.Close())
-		if cold, err := node.OpenNode(dir, img); err == nil {
-			_ = cold.Close()
-			t.Fatal("reopened rotated history with no H2 authority")
-		} else if !strings.Contains(err.Error(), "missing replay authentication at height 2") {
-			t.Fatal(err)
+		cold, err = node.OpenNode(damaged, img)
+		checkArchiveError(t, err)
+		defer func() { _ = cold.Close() }()
+		if _, err := cold.Records().InstalledReplay(2); err == nil || cold.Recovered(2, f.ID) || cold.Head() != head || cold.Halted() {
+			t.Fatal("missing H2 binding was trusted or disrupted the signed suffix", err)
 		}
+		_, err = cold.Records().InstalledReplay(1)
+		checkArchiveError(t, err)
+		checkRotationReleaseDenied(t, cold, coverage)
 	})
+	t.Run("complete independent proof", func(t *testing.T) {
+		n, err := node.OpenNode(dir, img)
+		checkArchiveError(t, err)
+		d.installOfflineProof(t, n, 2)
+		checkArchiveError(t, n.Close())
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		cold, err := node.OpenNode(dir, img)
+		checkArchiveError(t, err)
+		defer func() { _ = cold.Close() }()
+		checkArchiveError(t, cold.CheckRecovered(t.Context(), 2, f.ID))
+		if cold.Head() != head || cold.Halted() {
+			t.Fatal("independent coverage changed the signed suffix")
+		}
+		checkRotationReleaseDenied(t, cold, coverage)
+	})
+}
+
+// The operator supplied two verified Archives. Neither a checkpoint nor a
+// standalone proof authorizes signature reclamation or journal retirement.
+func checkRotationReleaseDenied(t *testing.T, n *node.Node, coverage da.RecoveryCoverage) {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	checkArchiveError(t, err)
+	signer, err := testkeys.Open(t.TempDir(), key, l1source.ArchivedFacts{})
+	checkArchiveError(t, err)
+	defer func() { _ = signer.Close() }()
+	if err := n.CheckSigningHistory(signer); err == nil {
+		t.Fatal("rotated observer resumed signing")
+	}
+	if err := n.ReconcileSigningBatch(signer, coverage, 1, true); err == nil || signer.RetiredThrough() != 0 {
+		t.Fatal("retired the signer journal without signer-approved finality", err)
+	}
+	if err := n.PruneSignatureBatch(t.Context(), coverage, 1); err == nil {
+		t.Fatal("signature GC accepted recovery permission alone")
+	}
+	p, err := n.SignatureProgress()
+	if err != nil || p.Through != 0 || n.Halted() {
+		t.Fatal("authorization failure advanced reclamation or halted", p, err)
+	}
+	_, err = n.Records().InstalledRecord(3)
+	checkArchiveError(t, err)
 }
 
 func (d archiveIntervals) openings(t *testing.T) string {

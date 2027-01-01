@@ -128,7 +128,11 @@ func (n *Node) reopenRecovery(ctx context.Context, head protocol.Head) error {
 	}
 	view := n.installedView
 	view.head = head
-	n.recovery, err = view.checkRecoveredPrefix(ctx, proof, ref.Through, 0)
+	var deferThrough uint64
+	if view.deferHistory() {
+		deferThrough = view.StateAnchor().H
+	}
+	n.recovery, err = view.checkRecoveredPrefix(ctx, proof, ref.Through, deferThrough)
 	return err
 }
 
