@@ -48,6 +48,9 @@ func SignedBatch(ctx context.Context, out io.Writer, img *genesis.Image, dir, hi
 	if err != nil {
 		return errors.Join(ErrCandidate, err)
 	}
+	if h, err := da.CheckUpdates(img, *parent, records); err != nil {
+		return fmt.Errorf("height %d: %w", h, errors.Join(ErrCandidate, err))
+	}
 	// Report a bad carrier and its retry index before requesting the
 	// independent signatures of a successfully decoded Batch.
 	if signed == "" {

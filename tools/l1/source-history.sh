@@ -39,6 +39,10 @@ done
 # Restart the collector and extend the selected history from its archived tip.
 "${l1_history[@]}" --l1-history-dir "$first" --count 2 --output "$first/extended"
 cp "$first/extended/000002.history.json" "$out/2.history.json"
+# A snapshot at H2 has no cached candidate. The two CL-only results leave
+# the parent unchanged, so each retry can use the same native proof.
+cp "$out/2.history.json" "$out/3.history.json"
+cp "$out/2.history.json" "$out/4.history.json"
 cp "$l1/source"/{manifest.json,authority.json,evidence.json,commitments.json,execution.l2state} "$out/"
 bn=$(jq -er .bn1 "$l1/sources.json")
 slot=$(jq -er .Evidence.light.data.finalized_header.beacon.slot "$out/2.history.json")

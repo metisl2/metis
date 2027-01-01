@@ -31,6 +31,18 @@ for field in data logIndex; do
   if "$run/metis-da" settlement publications verify "${common[@]}" --l1-evidence "$copy" > "$copy.log" 2>&1; then exit 1; fi
   rg 'settlement event is absent from its receipt' "$copy.log" >/dev/null
 done
+# A complete Accepted publication still needs a native proof for H1.
+# Use a fresh datadir so neither prior replay nor the producer can supply it.
+mkdir "$run/empty-history"
+if "$run/metis-node" replay finalized "${common[@]}" --l1-evidence "$evidence" \
+    --archive-config "$METIS_DA_ARCHIVE_CONFIG" --datadir "$run/missing-native" \
+    --history "$run/empty-history" > "$run/missing-native.json" 2>"$run/missing-native.log"; then
+  echo "Replay accepted an UPDATE without native History" >&2
+  exit 1
+fi
+jq -e '.VerifiedThrough==0 and .CommonHead.H==0 and .Gap.Height==1 and
+  (.Gap.Reason | contains("missing native UPDATE History"))' "$run/missing-native.json" >/dev/null
+test ! -e "$run/missing-native/genesis"
 cp -R "$work/history" "$run/interrupted-history"
 printf '{' > "$run/interrupted-history/$through.history.json"
 replay=("$run/metis-node" replay finalized "${common[@]}" --l1-evidence "$evidence" --archive-config "$METIS_DA_ARCHIVE_CONFIG" --datadir "$run/replay")

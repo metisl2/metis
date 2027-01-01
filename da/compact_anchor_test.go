@@ -14,8 +14,10 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -466,6 +468,64 @@ func TestCompactAnchorInvalid(t *testing.T) {
 		}
 		if got, err := RecoverIndexedBatch(rebound, blobs, hashes, v1Schedule, v.Records[i].Parent); err == nil || got != nil {
 			t.Fatal("wrong conditional suffix", i)
+		}
+	}
+}
+
+func TestDecodedUpdateAuthority(t *testing.T) {
+	v := loadSourceRecords(t)
+	dir := t.TempDir()
+	testarchive.Extract(t, "../spec/testvectors/source-history.tar.gz", dir)
+	img := testgenesis.ApprovedFrom(t, dir)
+	a := img.Anchor()
+	parent := protocol.SourcePublication{AnchorRoot: img.GenesisAnchorRoot(), BeaconSlot: a.BeaconSlot, ExecutionNumber: a.Number}
+	var entries []ReplayEntry
+	for i, r := range v.records {
+		var input []byte
+		if v.Records[i].AnchorBytes > 0 {
+			var err error
+			input, err = v.anchor(r.BuildContext().PublicationPlan)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		entries = append(entries, ReplayEntry{r, input})
+	}
+	if _, err := CheckUpdates(img, parent, entries); err != nil {
+		t.Fatal(err)
+	}
+	// Rebind the Plan so the SSZ root check succeeds. The installed
+	// Ethereum network, fork, time and authentication rules must still hold.
+	for _, pos := range []int{8, 80, 112, 248} {
+		raw := bytes.Clone(entries[0].Anchor)
+		raw[pos] ^= 1
+		root, err := genesis.AnchorInputRoot(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := protocol.DecodeRecord(v.wire[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		record.Open.PublicationPlan = root
+		input, err := record.ReplayInputs()
+		if err != nil || input.BuildContext().PublicationPlan != root {
+			t.Fatal("test Plan", err)
+		}
+		if h, err := CheckUpdates(img, parent, []ReplayEntry{{input, raw}}); err == nil || h != 1 {
+			t.Fatal("recommitted invalid Anchor", pos, h, err)
+		}
+	}
+	child, err := img.PublishedAnchor(entries[0].Anchor, v.Records[0].Plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []protocol.SourcePublication{
+		{AnchorRoot: parent.AnchorRoot, BeaconSlot: child.BeaconSlot, ExecutionNumber: a.Number},
+		{AnchorRoot: parent.AnchorRoot, BeaconSlot: a.BeaconSlot, ExecutionNumber: child.Number},
+	} {
+		if h, err := CheckUpdates(img, p, entries); err == nil || h != 1 {
+			t.Fatal("partial successor", err)
 		}
 	}
 }

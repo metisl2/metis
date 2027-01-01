@@ -62,7 +62,7 @@ node tools/run-go-tests.mjs ./internal/replay TestSnapshotBatchReplayCursor \
 node tools/run-go-tests.mjs ./node -race TestFinalizedSnapshot \
   --require-subtest=finalized_unsigned_continuation \
   --require-subtest={accepted,unregistered_checkpoint,checkpoint_before_acceptance} \
-  --require-subtest={ledger,storage,code,ancestor} \
+  --require-subtest={ledger,missing_source,storage,code,ancestor} \
   --require-subtest=existing_{signer,genesis,operator.json,keystore,operator.password} \
   --require-subtest={execution,published,installed}
 node tools/run-go-tests.mjs ./node -race TestFinalizedSnapshotSignatureRange \
@@ -75,13 +75,29 @@ node tools/run-go-tests.mjs ./internal/noderun -race -timeout=20m TestFinalizedA
   --require-subtest=recheck_prepared_target_after_head_advances \
   --require-subtest=Gateway --require-subtest=ImportedSnapshotWithoutEarlierSidecars
 node tools/run-go-tests.mjs ./p2p TestSnapshotHeaderRange
-cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
+cp "$work/history/"*.history.json "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
 # Verify the actual State-proof inputs across the two frozen Batch domains.
 go run ./cmd/metis-da inputs export "$(jq -er .ID "$work/first.batch.json")" "$(jq -er .ID "$work/next.batch.json")" \
   --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$run/archive" \
-  --transitions "$run/both.jsonl" > "$run/both.json"
+  --transitions "$run/both.jsonl" --blobs "$run/both.blobs" > "$run/both.json"
+# Keep the real Blobs and Manifest commitments intact while varying the private witness.
+verify_da(){
+  cargo run --quiet --locked -p metis-da-blob --bin verify-da -- "$1" "$run/both.blobs"
+}
+verify_da "$run/both.json" > "$run/verified.json"
+for change in 'del(.PublishedOpenings)' '.PublishedOpenings |= .[:1]' \
+  '.PublishedOpenings += [.PublishedOpenings[1]]' '.PublishedOpenings[1] = .PublishedOpenings[0]' \
+  '.PublishedOpenings |= reverse' '.Prepared[1].Parent.ConsensusRoot = .Parent.ConsensusRoot' \
+  '.Post.BlockID = .Parent.BlockID'; do
+  jq "$change" "$run/both.json" > "$run/altered.json"
+  if verify_da "$run/altered.json" 2>"$run/rejected.txt"; then
+    echo "verify-da accepted $change" >&2
+    exit 1
+  fi
+  rg -q 'missing field .PublishedOpenings|unexpected range, endpoint|DA verification failed' "$run/rejected.txt"
+done
 bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact exported_snapshot_batches
 export METIS_MIXED_HISTORY="$run"
 bash tools/nextest.sh run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact finalized_snapshot_interval

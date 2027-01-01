@@ -347,7 +347,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
     let mut extra = proof;
     extra.push(0);
     assert!(verify(&extra).is_err());
-    let successor = source.then(|| {
+    let successor = (source || snapshot).then(|| {
         metis_protocol::l1::successor(
             &authority,
             &initial,
@@ -463,6 +463,13 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
         let plan = planned
             .map(|a| a.value_root(&authority, version).unwrap())
             .unwrap_or(published);
+        if snapshot && (3..=4).contains(&h) {
+            let proof = serde_json::from_slice(&read(&format!("{h}.history.json"))).unwrap();
+            let retry =
+                metis_protocol::l1::successor(&authority, successor.as_ref().unwrap(), &proof)
+                    .unwrap();
+            assert_eq!(retry.value_root(&authority, version).unwrap(), plan);
+        }
         verify_open_context(&r, plan, parent_time, execution_time);
         assert_eq!(o.parent.h, h - 1);
         assert_eq!(o.parent.block_id, parent);

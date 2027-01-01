@@ -3,6 +3,7 @@ package da
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -19,6 +20,31 @@ const singleRecordPrefix = segmentHeaderSize + segmentRecordExtentBytes
 type ReplayEntry struct {
 	protocol.ReplayRecord
 	Anchor []byte
+}
+
+// CheckUpdates checks each decoded Anchor under the installed network and
+// execution schedule. This does not authenticate its Ethereum history.
+func CheckUpdates(image *genesis.Image, parent protocol.SourcePublication, entries []ReplayEntry) (uint64, error) {
+	for i := range entries {
+		r := &entries[i]
+		c := r.BuildContext()
+		update, next := r.Publication(parent.AnchorRoot)
+		if !update {
+			continue
+		}
+		a, err := image.PublishedAnchor(r.Anchor, c.PublicationPlan)
+		if err != nil {
+			return c.Height, err
+		}
+		if a.BeaconSlot <= parent.BeaconSlot || a.Number <= parent.ExecutionNumber ||
+			a.AuthenticationVersion != common.Hash(image.Schedule.Rules(c.ProtocolVersion).AuthenticationVersion) {
+			return c.Height, fmt.Errorf("UPDATE %s does not advance Published under the scheduled authentication rules", c.PublicationPlan)
+		}
+		if next != parent.AnchorRoot {
+			parent.AnchorRoot, parent.BeaconSlot, parent.ExecutionNumber = next, a.BeaconSlot, a.Number
+		}
+	}
+	return 0, nil
 }
 
 func canonicalRecords(entries []ReplayEntry) []protocol.ReplayRecord {

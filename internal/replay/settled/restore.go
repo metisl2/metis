@@ -142,6 +142,9 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 		}
 		return bad(m.StartHeight, nil, err)
 	}
+	if h, err := da.CheckUpdates(image, *publication, records); err != nil {
+		return bad(h, nil, err)
+	}
 	for id, key := range keys {
 		if err := n.History().RetainPublicKey(protocol.KeyRecord{Algorithm: key.Algorithm, KeyID: id}, key.PublicKey); err != nil {
 			return bad(m.StartHeight, nil, err)

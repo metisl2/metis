@@ -110,10 +110,20 @@ fn exported_snapshot_batches() -> Result<()> {
         let h = state.head.h;
         let el = if h < 4 { 1 } else { 4 };
         let signed = ReplayRecord::decode_canonical(&std::fs::read(run.join(format!("{h}.ssz")))?)?;
+        let mut published = initial.clone();
+        // Only a NORMAL publishes the verified successor. H2 and H3
+        // leave the checkpoint at A even though they attempted B.
+        for height in [1, 4].into_iter().filter(|height| *height <= h) {
+            published = successor(
+                authority.as_json(),
+                &published,
+                &read(&format!("{height}.history.json"))?,
+            )?;
+        }
         let opening = replay::ParentOpening {
             consensus: signed.header.clone(),
             execution: decode_exact(&std::fs::read(run.join(format!("{el}.header.rlp")))?)?,
-            published: authenticate(authority.as_json(), &evidence)?,
+            published,
         };
         replay::StateParent::from_approved(schedule, state, opening)
     };
@@ -135,6 +145,10 @@ fn exported_snapshot_batches() -> Result<()> {
     let mut lines = BufReader::new(std::fs::File::open(run.join("both.jsonl"))?).lines();
     let mut facts = HistoryFacts::default();
     let batches = inputs["Prepared"].as_array().unwrap();
+    assert_eq!(
+        inputs["PublishedOpenings"].as_array().unwrap().len(),
+        batches.len()
+    );
     assert_eq!(batches.len(), 2);
     for (i, p) in batches.iter().enumerate() {
         let m = &p["Manifest"];
@@ -3225,6 +3239,10 @@ fn maximum_recovery_settlement() -> Result<()> {
             format!("parent-{}", range.head().h)
         };
         let data = json(&format!("{name}.inputs.json"))?;
+        assert_eq!(
+            data["PublishedOpenings"].as_array().unwrap().len(),
+            data["Prepared"].as_array().unwrap().len()
+        );
         let PublishedRange {
             public,
             manifests,
@@ -3381,6 +3399,10 @@ fn check_capacity(history: Fixture, ranges: &[(&str, &[usize])]) -> Result<()> {
     )?;
     for &(name, expected_counts) in ranges {
         let data = json(&format!("{name}.inputs.json"))?;
+        assert_eq!(
+            data["PublishedOpenings"].as_array().unwrap().len(),
+            data["Prepared"].as_array().unwrap().len()
+        );
         let PublishedRange {
             public,
             manifests,
