@@ -37,5 +37,5 @@ node tools/run-go-tests.mjs ./internal/noderun "$@" -tags=metis_dev_recovery Tes
   --require-subtest=mounted_endpoints/{H2,H5,unknown_target} \
   --require-subtest=sparse_audit/{no_endpoints,end_only,both_endpoints} \
   --require-subtest=rotated_recovery_approval \
-  --require-subtest=rotated_recovery_approval/missing_reference \
+  --require-subtest=rotated_recovery_approval/{missing_reference,complete_independent_proof} \
   --require-subtest=offline_signature_proof

@@ -1,0 +1,69 @@
+phase,case,walk,row,certificate,proof,batch,execute,opening,da,replay_heights
+before-access,Rotation/head=5/anchor=2/signed/unsigned=0/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/signed/unsigned=0/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/signed/unsigned=0/open,1,3,0,0,0,3,0,0,3 4 5
+before-access,Rotation/head=5/anchor=2/releaseFirst/unsigned=2/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/releaseFirst/unsigned=2/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/releaseFirst/unsigned=2/open,1,8,1,0,1,3,0,0,1 2 1 2 2 3 4 5
+before-access,Rotation/head=5/anchor=2/releaseAll/unsigned=5/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/releaseAll/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/releaseAll/unsigned=5/open,1,11,2,0,2,3,0,0,1 2 1 2 2 3 3 4 5 4 5
+before-access,Rotation/head=5/anchor=2/offline/unsigned=5/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/offline/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/offline/unsigned=5/open,1,11,0,0,2,3,0,0,2 1 2 3 4 5 1 2 3 4 5
+before-access,Rotation/head=5/anchor=2/signatureProof/unsigned=5/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/signatureProof/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=2/signatureProof/unsigned=5/open,1,10,0,1,1,3,0,0,1 1 2 3 4 5 2 3 4 5
+before-access,Rotation/head=5/anchor=5/signed/unsigned=0/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/signed/unsigned=0/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/signed/unsigned=0/open,1,0,0,0,0,0,0,0,
+before-access,Rotation/head=5/anchor=5/releaseFirst/unsigned=2/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/releaseFirst/unsigned=2/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/releaseFirst/unsigned=2/open,1,5,1,0,1,0,0,0,1 2 1 2 2
+before-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/open,1,11,2,0,2,0,0,0,1 2 1 2 2 3 3 4 5 4 5
+before-access,Rotation/head=5/anchor=5/offline/unsigned=5/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/offline/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/offline/unsigned=5/open,1,11,0,0,2,0,0,0,2 1 2 3 4 5 1 2 3 4 5
+before-access,Rotation/head=5/anchor=5/signatureProof/unsigned=5/history/first,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/signatureProof/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+before-access,Rotation/head=5/anchor=5/signatureProof/unsigned=5/open,1,10,0,1,1,0,0,0,1 1 2 3 4 5 2 3 4 5
+before-access,Indexes/anchor=2/open,0,2,0,0,0,0,2,1,2 2
+before-access,Indexes/anchor=5/open,0,2,0,0,0,0,2,1,2 2
+before-access,Observer/anchor=2/open,1,15,0,0,2,3,2,1,2 1 2 3 4 5 1 2 3 4 5 4 2 2 4
+before-access,Observer/anchor=5/open,1,13,0,0,2,0,2,1,2 1 2 3 4 5 1 2 3 4 5 2 2
+final-access,Rotation/head=5/anchor=2/signed/unsigned=0/history/first,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=2/signed/unsigned=0/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=2/signed/unsigned=0/open,0,3,0,0,0,3,0,0,3 4 5
+final-access,Rotation/head=5/anchor=2/releaseFirst/unsigned=2/history/first,0,3,1,0,1,0,0,0,1 1 2
+final-access,Rotation/head=5/anchor=2/releaseFirst/unsigned=2/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=2/releaseFirst/unsigned=2/open,0,3,0,0,0,3,0,0,3 4 5
+final-access,Rotation/head=5/anchor=2/releaseAll/unsigned=5/history/first,0,3,1,0,1,0,0,0,1 1 2
+final-access,Rotation/head=5/anchor=2/releaseAll/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=2/releaseAll/unsigned=5/open,0,6,1,0,1,3,0,0,3 3 4 5 4 5
+final-access,Rotation/head=5/anchor=2/offline/unsigned=5/history/first,0,3,0,0,1,0,0,0,1 2 1
+final-access,Rotation/head=5/anchor=2/offline/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=2/offline/unsigned=5/open,0,6,0,0,1,3,0,0,3 4 5 3 4 5
+final-access,Rotation/head=5/anchor=2/signatureProof/unsigned=5/history/first,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=2/signatureProof/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=2/signatureProof/unsigned=5/open,0,8,0,1,1,3,0,0,3 1 2 3 4 5 4 5
+final-access,Rotation/head=5/anchor=5/signed/unsigned=0/history/first,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=5/signed/unsigned=0/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=5/signed/unsigned=0/open,0,0,0,0,0,0,0,0,
+final-access,Rotation/head=5/anchor=5/releaseFirst/unsigned=2/history/first,0,4,1,0,1,0,0,0,1 2 1 2
+final-access,Rotation/head=5/anchor=5/releaseFirst/unsigned=2/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=5/releaseFirst/unsigned=2/open,0,0,0,0,0,0,0,0,
+final-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/history/first,0,4,1,0,1,0,0,0,1 2 1 2
+final-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=5/releaseAll/unsigned=5/open,0,0,0,0,0,0,0,0,
+final-access,Rotation/head=5/anchor=5/offline/unsigned=5/history/first,0,4,0,0,1,0,0,0,2 1 2 1
+final-access,Rotation/head=5/anchor=5/offline/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=5/offline/unsigned=5/open,0,0,0,0,0,0,0,0,
+final-access,Rotation/head=5/anchor=5/signatureProof/unsigned=5/history/first,0,6,0,1,1,0,0,0,1 1 2 3 4 5
+final-access,Rotation/head=5/anchor=5/signatureProof/unsigned=5/history/repeat,0,1,0,0,0,0,0,0,1
+final-access,Rotation/head=5/anchor=5/signatureProof/unsigned=5/open,0,0,0,0,0,0,0,0,
+final-access,Indexes/anchor=2/open,0,0,0,0,0,0,2,1,
+final-access,Indexes/anchor=5/open,0,2,0,0,0,0,2,1,2 2
+final-access,Observer/anchor=2/open,0,8,0,0,1,3,2,1,3 4 5 3 4 5 4 4
+final-access,Observer/anchor=5/open,0,2,0,0,0,0,2,1,2 2

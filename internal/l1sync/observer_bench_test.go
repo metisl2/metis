@@ -39,7 +39,7 @@ func BenchmarkStartupObserver(b *testing.B) {
 	for _, h := range []uint64{2, 5} {
 		b.Run(fmt.Sprintf("anchor=%d", h), func(b *testing.B) {
 			dir := b.TempDir()
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			listener, err := (&net.ListenConfig{}).Listen(b.Context(), "tcp4", "127.0.0.1:0")
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -90,7 +90,7 @@ func measureObserver(b *testing.B, dir, url string, head protocol.Head) {
 		for {
 			select {
 			case <-done:
-				return nil, fmt.Errorf("observer exited before becoming ready: %v", runErr)
+				return nil, fmt.Errorf("observer exited before becoming ready: %w", runErr)
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-poll.C:
@@ -122,7 +122,7 @@ func measureObserver(b *testing.B, dir, url string, head protocol.Head) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode != http.StatusOK {
 			b.Fatal(resp.Status)
 		}
