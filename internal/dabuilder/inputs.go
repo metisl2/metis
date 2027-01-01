@@ -105,6 +105,9 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for _, output := range outputs {
 		if output.file == nil {
 			continue
@@ -143,12 +146,19 @@ func loadPreparedRange(a *da.Archive, network common.Hash, ids []common.Hash) ([
 }
 
 func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepared []da.Prepared, schedule protocol.Schedule, blobsOut, transitions *os.File) ([]prover.HistoryFact, error) {
+	view := n.History().WithContext(ctx)
+	stream := view.TransitionStream()
+	// A nil writer requests facts without opening execution Witnesses.
+	var out io.Writer
+	if transitions != nil {
+		out = transitions
+	}
 	var facts []prover.HistoryFact
 	for _, p := range prepared {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		parent, err := n.Records().WithContext(ctx).InstalledHeadAt(p.Manifest.StartHeight - 1)
+		parent, err := view.Records().InstalledHeadAt(p.Manifest.StartHeight - 1)
 		if err != nil {
 			return nil, err
 		}
@@ -159,7 +169,7 @@ func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepar
 		if err != nil {
 			return nil, err
 		}
-		current, err := rangeFacts(ctx, n, records, transitions)
+		current, err := rangeFacts(ctx, n, stream, records, out)
 		if err != nil {
 			return nil, err
 		}
@@ -193,23 +203,13 @@ func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) (
 	return blobs, records, nil
 }
 
-func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.ReplayRecord, transitions *os.File) ([]prover.HistoryFact, error) {
-	view := n.History().WithContext(ctx)
+func rangeFacts(ctx context.Context, n *metisnode.Node, stream *metisnode.TransitionStream, records []protocol.ReplayRecord, transitions io.Writer) ([]prover.HistoryFact, error) {
 	var facts []prover.HistoryFact
 	for i := range records {
 		decoded := &records[i]
-		if transitions != nil {
-			if err := view.WriteTransition(ctx, transitions, decoded); err != nil {
-				return nil, err
-			}
-		} else {
-			inputs, err := view.Records().InstalledReplay(decoded.Header.Height)
-			if err != nil {
-				return nil, err
-			}
-			if !inputs.EqualInputs(decoded) {
-				return nil, errors.New("replay inputs differ from installed history")
-			}
+		parent, err := stream.WriteTransition(ctx, transitions, decoded)
+		if err != nil {
+			return nil, err
 		}
 		input, err := n.SourceInput(decoded.BuildContext().PublicationPlan)
 		if err != nil {
@@ -218,13 +218,6 @@ func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.Repla
 		candidate, err := genesis.OpenPublishedAnchor(input, decoded.BuildContext().PublicationPlan)
 		if err != nil {
 			return nil, err
-		}
-		parent, err := view.InstalledPublication(decoded.BuildContext().Parent.H)
-		if err != nil {
-			return nil, err
-		}
-		if parent == nil || parent.Head != decoded.BuildContext().Parent {
-			return nil, errors.New("unmatched parent publication")
 		}
 		facts = append(facts, prover.HistoryFact{Slot: candidate.BeaconSlot, BeaconRoot: candidate.BeaconRoot, ExecutionHash: candidate.Origin.BlockHash},
 			prover.HistoryFact{Slot: parent.BeaconSlot, BeaconRoot: parent.BeaconRoot, ExecutionHash: parent.ExecutionHash})
