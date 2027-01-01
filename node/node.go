@@ -47,6 +47,9 @@ type installedState struct {
 	// One verified predecessor, without retaining a chain of prior views.
 	parentHead   protocol.Head
 	parentLedger *state.BidState
+	// L2 consensus time of the last installed NORMAL that changed the Anchor.
+	// Rebuilt during replay and zero until the first UPDATE after Genesis.
+	lastAnchorUpdate time.Time
 }
 
 type installedBackend struct {
@@ -163,9 +166,9 @@ func (n *installer) fork() *workingState {
 // Node alone publishes the committed state and coordinates live duties.
 type Node struct {
 	installer
-	runtime          *nodeRuntime
-	l1AnchorMaturity time.Duration
-	observed         *protocol.SignedHeader
+	runtime       *nodeRuntime
+	l1Publication l1source.PublicationPolicy
+	observed      *protocol.SignedHeader
 	// OnExecutionHead receives the newly visible interval (previous, current]
 	// under the coordinator, once per atomic execution advance.
 	OnExecutionHead func(previous, current uint64)

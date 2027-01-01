@@ -165,6 +165,25 @@ func TestCollectorStartsAtFinalizedEndpoint(t *testing.T) {
 	}
 }
 
+type selectionCase struct {
+	name              string
+	elapsed, maturity time.Duration
+	want              common.Hash
+	eligible          bool
+}
+
+func checkSelections(t *testing.T, a *Archive, parent common.Hash, start time.Time, cases []selectionCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, ok, err := a.Select(parent, start.Add(tc.elapsed), tc.maturity)
+			if err != nil || ok != tc.eligible || ok && root != tc.want {
+				t.Fatalf("after %s with %s maturity: got %s, %t, %v, want %s, %t", tc.elapsed, tc.maturity, root, ok, err, tc.want, tc.eligible)
+			}
+		})
+	}
+}
+
 func TestL1ArchiveSelectionAndPinnedRetention(t *testing.T) {
 	authority, evidence, first, second := sourceArchiveFixture(t)
 	parent, err := Authenticate(authority, evidence)
@@ -198,17 +217,12 @@ func TestL1ArchiveSelectionAndPinnedRetention(t *testing.T) {
 	if err := c.Prepare(t.Context(), parent, parent.Finality, identify, proofLimit); err != nil {
 		t.Fatal(err)
 	}
-	assertSelection := func(at time.Time, maturity time.Duration, want common.Hash, eligible bool) {
-		t.Helper()
-		root, ok, err := a.Select(parent.Finality, at, maturity)
-		if err != nil || ok != eligible || eligible && root != want {
-			t.Fatalf("selection at %s with %s maturity: %s, %t, %v", at, maturity, root, ok, err)
-		}
-	}
-	assertSelection(start.Add(59*time.Second), DefaultAnchorMaturity, common.Hash{}, false)
-	assertSelection(start.Add(time.Minute), DefaultAnchorMaturity, firstAnchor.Finality, true)
-	assertSelection(start.Add(9*time.Second), 10*time.Second, common.Hash{}, false)
-	assertSelection(start.Add(10*time.Second), 10*time.Second, firstAnchor.Finality, true)
+	checkSelections(t, a, parent.Finality, start, []selectionCase{
+		{"before default maturity", 59 * time.Second, DefaultAnchorMaturity, common.Hash{}, false},
+		{"at default maturity", time.Minute, DefaultAnchorMaturity, firstAnchor.Finality, true},
+		{"before short maturity", 9 * time.Second, 10 * time.Second, common.Hash{}, false},
+		{"at short maturity", 10 * time.Second, 10 * time.Second, firstAnchor.Finality, true},
+	})
 	if err := a.Import(second, start.Add(45*time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -237,9 +251,13 @@ func TestL1ArchiveSelectionAndPinnedRetention(t *testing.T) {
 	if err := c.Prepare(t.Context(), parent, parent.Finality, identify, proofLimit); err != nil {
 		t.Fatal(err)
 	}
-	assertSelection(start.Add(time.Minute), DefaultAnchorMaturity, firstAnchor.Finality, true)
-	assertSelection(start.Add(5*time.Minute), DefaultAnchorMaturity, firstAnchor.Finality, true)
-	assertSelection(start.Add(5*time.Minute), 10*time.Second, firstAnchor.Finality, true)
+	checkSelections(t, a, parent.Finality, start, []selectionCase{
+		{"first matures with second present", time.Minute, DefaultAnchorMaturity, firstAnchor.Finality, true},
+		{"before second matures", 104 * time.Second, DefaultAnchorMaturity, firstAnchor.Finality, true},
+		{"at second maturity", 105 * time.Second, DefaultAnchorMaturity, secondAnchor.Finality, true},
+		{"both mature", 5 * time.Minute, DefaultAnchorMaturity, secondAnchor.Finality, true},
+		{"both mature with short delay", 5 * time.Minute, 10 * time.Second, secondAnchor.Finality, true},
+	})
 	raw, ok, err := a.Witness(parent.Finality, secondAnchor.Finality)
 	if err != nil || !ok {
 		t.Fatalf("joined witness missing: %v", err)
@@ -316,6 +334,114 @@ func TestL1ArchiveSelectionAndPinnedRetention(t *testing.T) {
 	}
 	if _, ok, err := a.Witness(parent.Finality, firstAnchor.Finality); err != nil || ok {
 		t.Fatalf("completed obligation retained old witness: %v", err)
+	}
+}
+
+func TestPublicationSurvivesPruning(t *testing.T) {
+	authority, evidence, first, second := sourceArchiveFixture(t)
+	parent, err := Authenticate(authority, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each authenticated hop fits, but the joined witness must stop at EL #25.
+	rawFirst, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSecond, err := json.Marshal(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := max(len(rawFirst), len(rawSecond))
+	identify := func(a Anchor) (common.Hash, error) { return a.Finality, nil }
+	for _, tc := range []struct {
+		name              string
+		pruneFirst, relay bool
+	}{
+		{name: "prepared before pruning"},
+		{name: "pruning before first preparation", pruneFirst: true},
+		{name: "relayed candidate between checkpoints", relay: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := pebble.New(t.TempDir(), 16, 16, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			a := NewArchive(db, authority)
+			start := time.Unix(1000, 0)
+			if err := a.Seed(evidence, start); err != nil {
+				t.Fatal(err)
+			}
+			intervals := []History{first, second}
+			if tc.relay {
+				middle, err := first.Successor(authority, parent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.OfferWitness(parent, rawFirst, identify, start); err != nil {
+					t.Fatal(err)
+				}
+				joined := joinHistory(parent, archivedAnchor{Anchor: middle, History: first}, second, &first)
+				intervals = []History{*joined}
+			}
+			for _, h := range intervals {
+				if err := a.Import(h, start); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Without RPC, the archive must supply both hops even after
+			// every row has aged past retention.
+			installed := parent
+			prune := func(cycle uint64) {
+				t.Helper()
+				if err := a.Prune(start.Add(time.Duration(cycle)*time.Hour), 2*time.Minute, cycle, installed.Finality); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.pruneFirst {
+				prune(1)
+			}
+			for _, step := range []struct {
+				cycle, number uint64
+				prepareErr    error
+			}{
+				{2, 25, ErrHistoryTooLarge},
+				{3, 32, nil},
+			} {
+				cycle, want := step.cycle, step.number
+				collector := Collector{Archive: a}
+				err := collector.Prepare(t.Context(), installed, installed.Finality, identify, limit)
+				if !errors.Is(err, step.prepareErr) {
+					t.Fatalf("prepare from EL #%d: got %v, want %v", installed.Number, err, step.prepareErr)
+				}
+				prune(cycle)
+				a = NewArchive(db, authority)
+				root, ok, err := a.Select(installed.Finality, start.Add(time.Duration(cycle)*time.Hour), DefaultAnchorMaturity)
+				if err != nil || !ok {
+					t.Fatalf("no mature successor to EL #%d: %v", installed.Number, err)
+				}
+				raw, found, err := a.Witness(installed.Finality, root)
+				if err != nil || !found || len(raw) > limit {
+					t.Fatalf("EL #%d witness: found %t, size %d, limit %d, err %v", want, found, len(raw), limit, err)
+				}
+				var h History
+				if err := json.Unmarshal(raw, &h); err != nil {
+					t.Fatal(err)
+				}
+				installed, err = h.Successor(authority, installed)
+				if err != nil || installed.Number != want || installed.Finality != root {
+					t.Fatalf("got EL #%d, want #%d: %v", installed.Number, want, err)
+				}
+				prune(cycle)
+			}
+			if tip, err := a.Visit(nil); err != nil || tip.Number != 32 {
+				t.Fatalf("retained tip EL #%d: %v", tip.Number, err)
+			}
+			if count, err := a.Count(); err != nil || count != 0 {
+				t.Fatalf("retained %d consumed intervals: %v", count, err)
+			}
+		})
 	}
 }
 
@@ -450,7 +576,7 @@ func TestConflictLatchesEvenWhenArchiveWriteFails(t *testing.T) {
 	}
 }
 
-func TestPublicationSkipsNewestWithImmatureRunnerUp(t *testing.T) {
+func TestPublicationSelectsNewestMature(t *testing.T) {
 	db, err := pebble.New(t.TempDir(), 16, 16, "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -461,22 +587,31 @@ func TestPublicationSkipsNewestWithImmatureRunnerUp(t *testing.T) {
 	defer b.Close()
 	parent := common.Hash{9}
 	now := time.Unix(1000, 0)
-	for i, age := range []time.Duration{time.Minute, time.Minute - time.Second, 0} {
-		child := common.Hash{byte(i + 1)}
-		key := append(append([]byte(candidateMetaPrefix), parent[:]...), child[:]...)
-		if err := putArchiveValue(b, key, candidateMeta{uint64(i + 1), now.Add(-age)}); err != nil {
+	// Slot 4 arrives before slot 3 and sorts between slots 3 and 2 by root.
+	for _, candidate := range []struct {
+		root common.Hash
+		slot uint64
+		age  time.Duration
+	}{
+		{common.Hash{3}, 1, time.Minute},
+		{common.Hash{2}, 2, 59 * time.Second},
+		{common.Hash{1}, 4, 5 * time.Second},
+		{common.Hash{0, 1}, 3, 0},
+	} {
+		key := append(append([]byte(candidateMetaPrefix), parent[:]...), candidate.root[:]...)
+		if err := putArchiveValue(b, key, candidateMeta{candidate.slot, now.Add(-candidate.age)}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := a.commit(b); err != nil {
 		t.Fatal(err)
 	}
-	if root, ok, err := a.Select(parent, now, DefaultAnchorMaturity); err != nil || !ok || root != (common.Hash{1}) {
-		t.Fatalf("eligible earlier candidate: %v %t %v", root, ok, err)
-	}
-	if root, ok, err := a.Select(parent, now, 10*time.Second); err != nil || !ok || root != (common.Hash{2}) {
-		t.Fatalf("eligible runner-up with shorter maturity: %v %t %v", root, ok, err)
-	}
+	checkSelections(t, a, parent, now, []selectionCase{
+		{"only slot 1 mature", 0, DefaultAnchorMaturity, common.Hash{3}, true},
+		{"slot 2 mature with short delay", 0, 10 * time.Second, common.Hash{2}, true},
+		{"slot 4 matures before slot 3", 55 * time.Second, DefaultAnchorMaturity, common.Hash{1}, true},
+		{"all slots mature", time.Minute, DefaultAnchorMaturity, common.Hash{1}, true},
+	})
 }
 
 func sourceArchiveFixture(t *testing.T) (Authority, Evidence, History, History) {

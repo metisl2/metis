@@ -206,6 +206,8 @@ Each core member sets `Algorithm` to `1` and reads its ML-DSA-65 public key from
 
 Devnet initialization creates `operator.key` and `operator.password` for each fixture operator. The fixture keys are public development inputs. Existing member configurations are preserved on restart. Start in a fresh directory so both chains initialize the KeyReveal fee escrow and pending requests under the approved Genesis version.
 
+`metis-devnet init` sets [`L1AnchorMinPublishInterval`](genesis-and-l1.md#l1-source-synchronization-and-the-public-publication-plan) to `"5s"` when it creates a Validator’s `operator.json`. It preserves existing files. The cold-start test promotes a Sequencer and the KMS test replaces the file. Both omit the setting and use the 15-minute default. The operator rotation test keeps the five-second interval and sets `L1AnchorMaturity` to `"10s"` instead of the default 60 seconds.
+
 For a rotation, generate the encrypted successor key and read its consensus KeyID using the network instance from the approved manifest. The request must pay the Hub’s current fixed DA fee and the chosen Tip in Wei. Read `keyRevealDAFee()` before signing. Set the shell variables for your network instance, Hub and Escrow addresses, role index, RPC endpoints, password file, and funded Foundry account.
 
 ```sh

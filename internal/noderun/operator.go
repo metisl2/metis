@@ -17,6 +17,7 @@ import (
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
 	rolesigner "github.com/metisl2/metis/signer"
+	"github.com/metisl2/metis/storage"
 )
 
 const (
@@ -24,15 +25,32 @@ const (
 	defaultSignerJournal = "signer"
 )
 
+// Missing fields keep the zero value. Explicit null or empty strings must
+// not turn into omitted Validator settings during JSON decoding.
+type anchorDuration string
+
+func (d *anchorDuration) UnmarshalJSON(raw []byte) error {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	if value == "" {
+		return errors.New("explicit L1 Anchor settings require a non-empty duration string")
+	}
+	*d = anchorDuration(value)
+	return nil
+}
+
 type OperatorConfig struct {
-	L1AnchorMaturity   string `json:",omitempty"`
-	L1HistoryRetention string `json:",omitempty"`
-	Algorithm          uint16
-	PublicKey          hexutil.Bytes
-	KeyFile            string `json:",omitempty"`
-	PasswordFile       string `json:",omitempty"`
-	KMSKeyARN          string `json:",omitempty"`
-	SignerJournal      string `json:",omitempty"`
+	L1AnchorMaturity           anchorDuration `json:",omitempty"`
+	L1AnchorMinPublishInterval anchorDuration `json:",omitempty"`
+	L1HistoryRetention         string         `json:",omitempty"`
+	Algorithm                  uint16
+	PublicKey                  hexutil.Bytes
+	KeyFile                    string `json:",omitempty"`
+	PasswordFile               string `json:",omitempty"`
+	KMSKeyARN                  string `json:",omitempty"`
+	SignerJournal              string `json:",omitempty"`
 }
 
 func (cfg *OperatorConfig) UnmarshalJSON(data []byte) error {
@@ -120,37 +138,64 @@ func (s *service) openSigner(ctx context.Context, dir string, role Role, history
 	return operator, nil
 }
 
-func (cfg OperatorConfig) l1Policy(role Role) (maturity, retention time.Duration, err error) {
-	maturity = l1source.DefaultAnchorMaturity
-	if cfg.L1AnchorMaturity != "" {
+func (cfg OperatorConfig) l1Policy(role Role) (l1source.PublicationPolicy, time.Duration, error) {
+	policy := l1source.DefaultPublicationPolicy()
+	for _, setting := range []struct {
+		name   string
+		value  anchorDuration
+		target *time.Duration
+	}{
+		{"L1AnchorMaturity", cfg.L1AnchorMaturity, &policy.Maturity},
+		{"L1AnchorMinPublishInterval", cfg.L1AnchorMinPublishInterval, &policy.MinPublishInterval},
+	} {
+		if setting.value == "" {
+			continue
+		}
 		if role != ValidatorRole {
-			return 0, 0, errors.New("L1AnchorMaturity is only supported on the Validator")
+			return policy, 0, fmt.Errorf("%s is only supported on the Validator", setting.name)
 		}
-		maturity, err = time.ParseDuration(cfg.L1AnchorMaturity)
-		if err != nil || maturity <= 0 {
-			return 0, 0, errors.New("L1AnchorMaturity must be a positive duration")
+		duration, err := time.ParseDuration(string(setting.value))
+		if err != nil || duration <= 0 {
+			return policy, 0, fmt.Errorf("%s must be a positive duration", setting.name)
 		}
+		*setting.target = duration
 	}
-	retention = l1source.DefaultRetention
+	retention := l1source.DefaultRetention
 	if cfg.L1HistoryRetention != "" {
+		var err error
 		retention, err = time.ParseDuration(cfg.L1HistoryRetention)
 		if err != nil {
-			return 0, 0, fmt.Errorf("invalid L1HistoryRetention: %w", err)
+			return policy, 0, fmt.Errorf("invalid L1HistoryRetention: %w", err)
 		}
 	}
-	if retention != 0 && retention <= maturity {
-		return 0, 0, fmt.Errorf("L1HistoryRetention must be 0 or a duration greater than %s", maturity)
+	if retention != 0 && retention <= policy.Maturity {
+		return policy, 0, fmt.Errorf("L1HistoryRetention must be 0 or a duration greater than %s", policy.Maturity)
 	}
-	return maturity, retention, nil
+	return policy, retention, nil
+}
+
+// Allow 4 KiB per slot for a JSON execution and Beacon header pair.
+// Reserve half the witness for finality evidence and irregular advances.
+// Preparation still checks the exact encoded size of every candidate.
+func maxAnchorPublishInterval(slotSeconds uint64) time.Duration {
+	const headerPairBudget = 4 << 10
+	const slots = storage.ReplaySourceLimit / 2 / headerPairBudget
+	return slots * time.Duration(slotSeconds) * time.Second // #nosec G115 -- validated L1 authority slot duration.
 }
 
 func (s *service) configureL1Signer(cfg OperatorConfig, role Role, history []string, img *genesis.Image) (rolesigner.FinalizedSource, error) {
-	maturity, retention, err := cfg.l1Policy(role)
+	policy, retention, err := cfg.l1Policy(role)
 	if err != nil {
 		return nil, err
 	}
+	if role == ValidatorRole {
+		slotSeconds := img.SourceAuthority().SlotSeconds
+		if limit := maxAnchorPublishInterval(slotSeconds); policy.MinPublishInterval > limit {
+			return nil, fmt.Errorf("L1AnchorMinPublishInterval exceeds %s for %ds L1 slots and a %d-byte witness limit", limit, slotSeconds, storage.ReplaySourceLimit)
+		}
+	}
 	s.l1Retention = retention
-	s.l1Archive = s.node.OpenL1Archive(maturity)
+	s.l1Archive = s.node.OpenL1Archive(policy)
 	if s.l1Independent.ExecutionURL == "" {
 		return signerFinalizedSource(history, img)
 	}

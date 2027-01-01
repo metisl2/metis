@@ -91,7 +91,7 @@ func InitNetwork(root string, base int, public bool, gatewayCount int) error {
 	return nil
 }
 
-func developmentOperator(dir string, fixtureSeed byte) error {
+func developmentOperator(dir string, role noderun.Role, fixtureSeed byte) error {
 	path := filepath.Join(dir, noderun.OperatorConfigFile)
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -105,6 +105,10 @@ func developmentOperator(dir string, fixtureSeed byte) error {
 		return err
 	}
 	cfg := noderun.OperatorConfig{Algorithm: protocol.MLDSA65Algorithm, PublicKey: native.PublicKey().Bytes(), KeyFile: "operator.key", PasswordFile: "operator.password"}
+	if role == noderun.ValidatorRole {
+		// Keep repeated updates within the local bridge and CI wait budgets.
+		cfg.L1AnchorMinPublishInterval = "5s"
+	}
 	passwordPath := filepath.Join(dir, cfg.PasswordFile)
 	password, err := signing.ReadPasswordFile(passwordPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -189,7 +193,7 @@ func (t *networkTopology) initMember(dir, name string, i, base int, public bool)
 		default:
 			return fmt.Errorf("unknown development operator %q", name)
 		}
-		if err := developmentOperator(dir, fixtureSeed); err != nil {
+		if err := developmentOperator(dir, c.Role, fixtureSeed); err != nil {
 			return err
 		}
 	}
