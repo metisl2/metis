@@ -257,7 +257,7 @@ func TestReplayDeliveryJudgmentWindow(t *testing.T) {
 			if err := storage.StoreReceivedDelivery(db, 1, 1, tc.at, receipt); err != nil {
 				t.Fatal(err)
 			}
-			body, bodyErr := auction.Body()
+			body, bodyErr := auction.Body(r.DAGasPrice)
 			if bodyErr != nil {
 				t.Fatal(bodyErr)
 			}
@@ -629,7 +629,7 @@ func TestDeliveredWitnessBounds(t *testing.T) {
 			if tc.predicate == protocol.InvalidKeyRevealPredicate {
 				auction.Decision.Evidence = protocol.DecisionEvidence{Variant: protocol.KeyRevealFaultEvidenceSelector, Data: protocol.KeyRevealFaultLocator{Stage: protocol.KeyRevealFaultSequence}}
 			}
-			body, bodyErr := auction.Body()
+			body, bodyErr := auction.Body(r.DAGasPrice)
 			if bodyErr != nil {
 				t.Fatal(bodyErr)
 			}

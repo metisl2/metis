@@ -132,7 +132,7 @@ NO_REVEAL uses the actual sealed T_cons and parent JailSeconds. Reject overflow 
 
 ### 2.5 Production block authentication content and hash no-loop rules
 
-The signed header binds the parent, execution time, result, CL root, EL hash and SSZ body root. Both sources derive the DA price from the authenticated parent parameters and published L1Anchor. A History Witness opens that anchor. Only auctions have a DecisionWindowStart. Both CL-only kinds preserve the prior EL and L1 anchors.
+The signed header binds the parent, execution time, result, CL root, EL hash and SSZ body root. Every H > 0 commits to DAGasPrice, including both CL-only outcomes. Both producers and all replays with parent state derive and check it from the authenticated parent parameters and published L1Anchor. The 292-byte BuildContext and four-byte Production offset precede the eight-byte LE price. Production starts at byte 304. Only the Result signature binds the new field through BodyRoot. Open, AuctionID, Bid and candidate payload commitments keep their inputs. A History Witness opens that anchor. Only auctions have a DecisionWindowStart. Both CL-only kinds preserve the prior EL and L1 anchors.
 
 #### 2.5.1 SSZ Object Root, BlockID, and Signature Digest (Implementation Baseline)
 
@@ -158,7 +158,7 @@ The ordinary Result header is a fixed 185-byte SSZ container. Its fields in orde
 ```text
 BuildContext = (ValidatorKeyID, NetworkInstanceID, ProtocolVersion, Parent,
     Height, OpenTime, ExecutionTime, Pacing, PublicationPlan, MaxCandidateBytes)
-ResultBody = Container[Context: BuildContext, Production: Union[AuctionProduction, ValidatorProduction]]
+ResultBody = Container[Context: BuildContext, Production: Union[AuctionProduction, ValidatorProduction], DAGasPrice: uint64]
 AuctionProduction = (Attempt, BidDeadline, SelectionDeadline, RevealWindow, WinningBid,
     Descriptor, Selection, DecisionWindowStart, Predicate, Evidence)
 ValidatorProduction = Container[Payload: Bytes32]

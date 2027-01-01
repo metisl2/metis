@@ -122,6 +122,7 @@ type SignedHeader struct {
 	Signature NativeSignature `ssz-max:"65536"`
 }
 type Record struct {
+	DAGasPrice         uint64
 	Validator          *ValidatorBuild
 	Open               Open
 	Winner             SignedBid

@@ -313,7 +313,7 @@ func TestValidatorDraft(t *testing.T) {
 	}
 	vbuild, _ := replay.ValidatorBuild()
 	vbuild.Context.OpenTime++
-	replay.ResultBody = vbuild.Body()
+	replay.ResultBody = vbuild.Body(replay.DAGasPrice)
 	if _, err = replay.CheckPayload(); err == nil {
 		t.Fatal("accepted a payload from another build context without PoP")
 	}

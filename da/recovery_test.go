@@ -1493,7 +1493,7 @@ func sizedInvalidRecords(t *testing.T, sizes [3]int, randomTail int) (map[uint64
 		}
 		if randomTail == 0 {
 			// Sizes in the NONE restart case describe independent first records.
-			base = 418
+			base = 426
 		}
 		r.OriginalInput = make([]byte, size-singleRecordPrefix-base)
 		if h == 2 && randomTail > 0 {

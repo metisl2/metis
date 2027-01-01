@@ -13,7 +13,8 @@ const container = (fields) => {
   return chunks[0];
 };
 const vector = (predicate, start, locator, self = false) => {
-  const kind = predicate ? 3 : 2;
+  const kind = self ? 1 : predicate ? 3 : 2;
+  const price = self ? 0x0102030405060708n : predicate ? 0xffffffffffffffffn : 0n;
   const selector = locator.length ? 1 : 0;
   const u64 = (n) => uintLE(n, 8);
   const ctx = [
@@ -41,7 +42,8 @@ const vector = (predicate, start, locator, self = false) => {
   ];
   const wire = Buffer.concat([
     ...ctx,
-    uintLE(296, 4),
+    uintLE(304, 4),
+    u64(price),
     Buffer.from([Number(self)]),
     ...(self ? [hash(8)] : [...branch, uintLE(313, 4), Buffer.from([selector, ...locator])]),
   ]);
@@ -50,7 +52,7 @@ const vector = (predicate, start, locator, self = false) => {
   branch.splice(4, 3, zeroContainer(6), zeroContainer(4), zeroContainer(4));
   const faultRoot = locator.length ? pair(uintLE(locator[0], 32), uintLE(locator[1], 32)) : hash(0);
   const production = self ? hash(8) : container([...branch, pair(faultRoot, uintLE(selector, 32))]);
-  const root = pair(container(ctx), pair(production, uintLE(Number(self), 32)));
+  const root = container([container(ctx), pair(production, uintLE(Number(self), 32)), u64(price)]);
   const header = container([
     hash(5),
     uintLE(kind, 1),
@@ -66,6 +68,7 @@ const vector = (predicate, start, locator, self = false) => {
   domain.write("METIS_BLOCK_ID");
   return {
     kind,
+    price,
     start,
     ssz: wire.toString("hex"),
     root: root.toString("hex"),
@@ -81,11 +84,13 @@ const [none, fault, validator] = valid.map(({ ssz }) => ssz);
 emit({
   valid,
   invalid: {
+    unpriced: none.slice(0, 584) + "28010000" + none.slice(608),
+    truncated_price: validator.slice(0, 606),
     truncated: none.slice(0, -2),
     trailing_none: none + "00",
     unknown_selector: none.slice(0, -2) + "02",
     fixed_section_overlap: none.slice(0, 584) + "27010000" + none.slice(592),
-    invalid_production: validator.slice(0, 592) + "02" + validator.slice(594),
+    invalid_production: validator.slice(0, 608) + "02" + validator.slice(610),
     trailing_validator: validator + "00",
     empty_fault: fault.slice(0, -4),
     trailing_fault: fault + "00",

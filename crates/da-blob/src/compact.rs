@@ -23,7 +23,7 @@ const VALIDATOR: u8 = (1 << 2) | NORMAL;
 // tag, ValidatorKeyID, OpenTime, ExecutionTime. Segment-specific
 // parent fields are inserted immediately after the tag.
 const BEFORE_PLAN: usize = 1 + 32 + 2 * 8;
-const COMMON: usize = BEFORE_PLAN + 32 + 8 + 32;
+const COMMON: usize = BEFORE_PLAN + 32 + 2 * 8 + 32;
 const FIRST: usize = 4 * 32 + 3 * 8;
 const BID: usize = 6 * 8 + 2 * 32;
 const HASH_AND_LENGTH: usize = 32 + 8;
@@ -285,6 +285,7 @@ pub(super) fn restore(
         publication_plan: f.take()?,
         max_candidate_bytes: f.u()?,
     };
+    let da_gas_price = f.u()?;
     let mut header = Header {
         network_instance_id: network,
         kind: tag & KIND_MASK,
@@ -359,6 +360,7 @@ pub(super) fn restore(
         body: ResultBody {
             context,
             production,
+            da_gas_price,
         },
         original_input,
     }

@@ -403,8 +403,8 @@ func TestCompactAnchorInvalid(t *testing.T) {
 	}
 	segment := v.segment(t, 2, false)
 	body := segment[22:]
-	const h2 = 820
-	if binary.LittleEndian.Uint32(body) != 564 || binary.LittleEndian.Uint32(body[h2:]) != 305 || len(body) != h2+561 {
+	const h2 = 828
+	if binary.LittleEndian.Uint32(body) != 572 || binary.LittleEndian.Uint32(body[h2:]) != 313 || len(body) != h2+569 {
 		t.Fatal("incorrect UPDATE lengths")
 	}
 	withBody := func(raw []byte) []byte {
@@ -421,8 +421,8 @@ func TestCompactAnchorInvalid(t *testing.T) {
 		{"missing last", func(b []byte) []byte { return b[:len(b)-252] }, true},
 		{"short first", func(b []byte) []byte { return slices.Delete(b, h2-1, h2) }, true},
 		{"substitute", func(b []byte) []byte { copy(b[len(b)-252:], v.Anchors[1].SSZ); return b }, false},
-		{"canonical size", func(b []byte) []byte { binary.LittleEndian.PutUint32(b[h2:], 804); return b }, true},
-		{"length includes Anchor", func(b []byte) []byte { binary.LittleEndian.PutUint32(b[h2:], 305+252); return b }, true},
+		{"canonical size", func(b []byte) []byte { binary.LittleEndian.PutUint32(b[h2:], 812); return b }, true},
+		{"length includes Anchor", func(b []byte) []byte { binary.LittleEndian.PutUint32(b[h2:], 313+252); return b }, true},
 		{"invalid second tag", func(b []byte) []byte { b[h2+4] = 6; return b }, true},
 		{"extra after UPDATE", func(b []byte) []byte { return append(b, v.Anchors[2].SSZ...) }, true},
 	} {

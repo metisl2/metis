@@ -98,7 +98,7 @@
     "event": "RangeAccepted(bytes32 indexed acceptedID,bytes32 indexed batchCommitment,uint64 start,uint64 end,StateAnchor parent,StateAnchor post,bytes32 proofConfigHash,bytes32[] batches)",
     "claim": ["bytes32[] batches","bytes32 range","bytes32 replayCommitment","bytes32 historyCheckpointID","StateAnchor post"],
     "range": "BE64(startHeight) || BE64(endHeight) || BE64(startExecutionTime) || BE64(endExecutionTime)",
-    "limits": {"minBatches":1,"maxBatches":64,"minHeights":"batches.length","maxHeights":"contiguous uint64 heights, at most floor((33292288-8)/(522+4)) = 63293 per V1 Batch (4050752 for 64 Batches) before nonempty fields and enforce both actual encoded and expanded sizes","calldataBytes":"4 + 32 * (19 + batches.length + ceil(proofBytes/32))"},
+    "limits": {"minBatches":1,"maxBatches":64,"minHeights":"batches.length","maxHeights":"contiguous uint64 heights, at most floor((33292288-8)/(530+4)) = 62345 per V1 Batch (3990080 for 64 Batches) before nonempty fields and enforce both actual encoded and expanded sizes","calldataBytes":"4 + 32 * (19 + batches.length + ceil(proofBytes/32))"},
     "batchCommitment": "K(abi.encodePacked(K(METIS_BATCHES_V2), uint256(batches.length), batches)) for ordered unique nonzero IDs, including singleton lists",
     "replayCommitment": "Start with the first Manifest replay commitment. For each subsequent value r use K(abi.encode(K(METIS_REPLAYS_V1), prior, r)).",
     "rangePublicationCommitment": "K(abi.encode(K(METIS_RANGE_PUBLICATION_V1), range, uint256[] bitmaps)). Array offset 96. L1 reads publishedBitmap in BatchID order and rejects zero. The Guest derives UINT256_MAX >> (256 - blobCount) independently for each Batch.",
@@ -212,7 +212,7 @@
     "vector": "testvectors/da/compact.json",
     "types": "b = uint8, B = bytes32, u = LE64, all times absolute seconds. tail consumes exactly the rest of this record.",
     "tags": {"1":"Auction NORMAL","2":"Auction NO_REVEAL","3":"Auction INVALID_PAYLOAD","5":"Validator NORMAL"},
-    "order": ["tag:b","first","executionRoot","validatorKeyID:B","openTime:u","executionTime:u","publicationPlan:B","maxCandidateBytes:u","consensusRoot:B","production"],
+    "order": ["tag:b","first","executionRoot","validatorKeyID:B","openTime:u","executionTime:u","publicationPlan:B","maxCandidateBytes:u","daGasPrice:u","consensusRoot:B","production"],
     "first": {"if":"record index within this segment == 0","order":["network:B","height:u","parentID:B","parentE:u","parentTime:u","parentConsensusRoot:B","parentExecutionHash:B"]},
     "executionRoot": {"if":"first or previous NORMAL","order":["parentExecutionRoot:B"]},
     "production": {
@@ -223,12 +223,12 @@
       "validator": ["executionHash:B","resultTime:u","tail"]
     },
     "columns": ["first","afterNormal","afterConsensusOnly","sszInputOffset"],
-    "prefixBytes": {"1":[417,265,233,804],"2":[457,305,273,804],"3":[418,266,234,804],"3:3":[420,268,236,806],"5":[345,193,161,522]},
+    "prefixBytes": {"1":[425,273,241,812],"2":[465,313,281,812],"3":[426,274,242,812],"3:3":[428,276,244,814],"5":[353,201,169,530]},
     "replayBytes": "sszInputOffset + compactBytes - selectedPrefixBytes <= maxRecordBytes",
     "parent": "Reset only on a Segment boundary. H >= 1. Copy H-1 and ParentID. After the first, inherit network, H=prior.H+1, ParentID=prior.BlockID, E=prior.parent.E+prior.NORMAL, Time/ConsensusRoot/ExecutionHash from prior header. Inherit prior.parent.ExecutionRoot only after CL-only. Verify these links across segments too.",
     "context": "Copy network, H and executionTime. Select supported ProtocolVersion by approved schedule at executionTime. One network and version per Batch. V1 pacing=1; parentTime<=openTime<=executionTime<=openTime+1; executionTime>0; resultTime>parentTime and >=executionTime. MaxCandidateBytes in [1048576,8388608]. State checks real EL time, roots, roles and configuration.",
     "auction": "Attempt >= 1, check openTime+8. BidDeadline=openTime+2, SelectionDeadline=openTime+3, SignedTime in closed interval. RevealWindow=2, RevealDeadline=SignedTime+2. Apply replayRecord.decisionWindow; resultTime >= start and for tag 2 >= deadline. Header execution hash is bidExecutionHash on NORMAL, otherwise parentExecutionHash. Retain original bid.",
-    "reconstruct": "Use original tail (canonical candidate except predicate 1), empty only for tag 2. Descriptor=(1,1,length,objectHash), length 1..MaxCandidateBytes, committed pair for tag 2. Derive Open/AuctionID or Validator context root, Payload, BidID, Selection, Evidence, BodyRoot, Header and BlockID by native rules. Derive replay.recordHash from canonical replayRecord SSZ and BE32(replayBytes), then both ordered folds. No reset at Blob, Segment or proof shard boundaries."
+    "reconstruct": "Copy daGasPrice into ResultBody for every tag before deriving BodyRoot. Use original tail (canonical candidate except predicate 1), empty only for tag 2. Descriptor=(1,1,length,objectHash), length 1..MaxCandidateBytes, committed pair for tag 2. Derive Open/AuctionID or Validator context root, Payload, BidID, Selection, Evidence, BodyRoot, Header and BlockID by native rules. Derive replay.recordHash from canonical replayRecord SSZ and BE32(replayBytes), then both ordered folds. No reset at Blob, Segment or proof shard boundaries."
   },
   "proverTask": {
     "nativeFixtures": {
@@ -245,7 +245,7 @@
     "builderCollection": {
       "scope": "Local Builder policy only. Keep fixed L1 publication groups.",
       "configuration": "Omit a field to use its default. Reject explicit JSON null for MaxCollectDuration, TargetBatchBlobs and MinLastBlobFillPercent.",
-      "expandedBudget": "After a durable admission or complete prefix replay, seal before reading the next height when fewer than 534 bytes of V1 R remain (4-byte extent, 522-byte Validator prefix, 8-byte empty CandidateInput). Otherwise check actual entry and dictionary costs at admission.",
+      "expandedBudget": "After a durable admission or complete prefix replay, seal before reading the next height when fewer than 542 bytes of V1 R remain (4-byte extent, 530-byte Validator prefix, 8-byte empty CandidateInput). Otherwise check actual entry and dictionary costs at admission.",
       "TargetBatchBlobs": {"default": 6, "minimum": 1, "maximum": 256, "type": "integer"},
       "MinLastBlobFillPercent": {"default": 87.5, "minimum": 0, "maximum": 100, "type": "number"},
       "sizeCut": "Use the complete sealed length including the extent and dictionary. Require at least TargetBatchBlobs occupied Blobs and max(1, ceil(130048 * MinLastBlobFillPercent / 100)) bytes in the current last Blob. Keep filling after crossing a Blob boundary.",
@@ -321,7 +321,11 @@
     "sszFields": ["ResultHeader", "ResultBody", "OriginalInput"],
     "signedSSZFields": ["ReplayRecord", "List[ByteList[65536],2]", "List[SigningKey,2]", "List[KeyRevealSidecar,16]"],
     "resultHeaderBytes": 185,
-    "resultBodySSZFields": [["Context", "BuildContext"], ["Production", "Union[AuctionProduction,ValidatorProduction]"]],
+    "resultBodySSZFields": [["Context", "BuildContext"], ["Production", "Union[AuctionProduction,ValidatorProduction]"], ["DAGasPrice", "uint64"]],
+    "productionOffset": 304,
+    "daGasPriceOffset": 296,
+    "priceHistoryVector": "testvectors/da/price-history.json.gz",
+    "daGasPrice": "LE64 at body offset 296 for every H > 0. Native and State verify against parent DA parameters and Published Anchor before CL-only exits. UPDATE takes effect at H+1. Only NORMAL charges.",
     "buildContextBytes": 292,
     "buildContextSSZFields": ["ValidatorKeyID:Bytes32", "NetworkInstanceID:Bytes32", "ProtocolVersion:uint32", "Parent:Head", "Height:uint64", "OpenTime:uint64", "ExecutionTime:uint64", "Pacing:uint64", "PublicationPlan:Bytes32", "MaxCandidateBytes:uint64"],
     "selectors": {"auction": 0, "validator": 1},

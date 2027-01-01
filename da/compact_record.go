@@ -17,7 +17,7 @@ const (
 	tagMissing        = byte(protocol.NoReveal)
 	tagInvalid        = byte(protocol.InvalidPayload)
 	tagValidator      = protocol.ValidatorSelector<<tagKindBits | tagNormal
-	commonSuffix      = 2*common.HashLength + 8 // PublicationPlan, MaxCandidateBytes, ConsensusRoot
+	commonSuffix      = 2*common.HashLength + 2*8 // PublicationPlan, MaxCandidateBytes, DAGasPrice, ConsensusRoot
 	commonPrefix      = 1 + common.HashLength + 2*8 + commonSuffix
 	firstParent       = 4*common.HashLength + 3*8
 	auctionFields     = 6*8 + 2*common.HashLength
@@ -39,13 +39,13 @@ func prefixBase(previous protocol.CommitResult) int {
 
 var (
 	auctionOffset = (protocol.ReplayRecord{ResultBody: func() protocol.ResultBody {
-		b, err := (protocol.AuctionBuild{}).Body()
+		b, err := (protocol.AuctionBuild{}).Body(0)
 		if err != nil {
 			panic(err)
 		}
 		return b
 	}()}).SizeSSZ()
-	validatorOffset = (protocol.ReplayRecord{ResultBody: protocol.ValidatorBuild{}.Body()}).SizeSSZ()
+	validatorOffset = (protocol.ReplayRecord{ResultBody: protocol.ValidatorBuild{}.Body(0)}).SizeSSZ()
 	errCompact      = errors.New("invalid compact record")
 )
 
@@ -90,7 +90,7 @@ func compactExtent(raw []byte, previous protocol.CommitResult) (prefix, canonica
 	if tail < 0 || (raw[0] == tagMissing) != (tail == 0) || tail > protocol.MaxRecordBytes-offset {
 		return 0, 0, errCompact
 	}
-	// The common suffix is Plan, MaxCandidateBytes, ConsensusRoot.
+	// MaxCandidateBytes immediately follows the publication plan.
 	maxCandidate := binary.LittleEndian.Uint64(raw[base-commonSuffix+common.HashLength:])
 	if !validCandidateLimit(maxCandidate) || uint64(tail) > maxCandidate {
 		return 0, 0, errCompact
@@ -230,6 +230,7 @@ func appendCompact(dst []byte, r *protocol.ReplayRecord, previous protocol.Commi
 	u(c.ExecutionTime)
 	b(c.PublicationPlan)
 	u(c.MaxCandidateBytes)
+	u(r.DAGasPrice)
 	b(h.ConsensusRoot)
 	if a, ok := r.Auction(); ok {
 		w := a.Winner
@@ -299,6 +300,7 @@ func restoreCompact(raw []byte, prefix int, previous replayLink, schedule protoc
 	c.ExecutionTime = u()
 	c.PublicationPlan = b()
 	c.MaxCandidateBytes = u()
+	price := u()
 	tail := raw[prefix:]
 	var err error
 	c.ProtocolVersion, err = schedule.RequireVersion(c.ExecutionTime)
@@ -310,7 +312,7 @@ func restoreCompact(raw []byte, prefix int, previous replayLink, schedule protoc
 	if tag == tagValidator {
 		h.ExecutionHash = b()
 		h.Time = u()
-		r.ResultBody = protocol.ValidatorBuild{Context: c}.Body()
+		r.ResultBody = protocol.ValidatorBuild{Context: c}.Body(price)
 	} else {
 		o, err := c.AuctionOpen(u())
 		if err != nil {
@@ -334,7 +336,7 @@ func restoreCompact(raw []byte, prefix int, previous replayLink, schedule protoc
 					Data: protocol.KeyRevealFaultLocator{Index: data[1], Stage: protocol.KeyRevealFaultStage(data[2])}}
 			}
 		}
-		r.ResultBody, err = a.Body()
+		r.ResultBody, err = a.Body(price)
 		if err != nil {
 			return r, err
 		}

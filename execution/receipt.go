@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -36,14 +37,27 @@ func (c History) TransactionReceipt(hash common.Hash) (*TransactionReceipt, erro
 	if err != nil || record == nil {
 		return nil, err
 	}
-	tx, receipt, price := record.Tx, record.Receipt, record.DAGasPrice
-	h := record.Header
+	tx, receipt, h := record.Tx, record.Receipt, record.Header
+	price, err := c.receiptPrice(h)
+	if err != nil {
+		return nil, err
+	}
 	signer := types.MakeSigner(c.Config(), h.Number, h.Time)
 	receipt.DeriveFields(signer, types.DeriveReceiptContext{
 		BlockHash: h.Hash(), BlockNumber: h.Number.Uint64(), BlockTime: h.Time, BaseFee: h.BaseFee,
 		Tx: tx, TxIndex: uint(record.TxIndex), GasUsed: record.GasUsed, LogIndex: record.FirstLogIndex,
 	})
 	return pricedReceipt(signer, tx, receipt, price, c.schedule.RulesAt(h.Time).DAEnvelopeUnits)
+}
+
+// A well-formed local index is trusted between installation and rebuild.
+func (c History) receiptPrice(h *types.Header) (uint64, error) {
+	price, err := c.store.BlockDAPrice(h.Hash())
+	if !errors.Is(err, storage.ErrDAPriceUnavailable) {
+		return price, err
+	}
+	slog.Warn("Missing or malformed DA price index, checking installed NORMAL", "block", h.Hash(), "number", h.Number)
+	return c.RecoverDAPrice(h)
 }
 
 func pricedReceipt(signer types.Signer, tx *types.Transaction, receipt *types.Receipt, price uint64, envelopeUnits uint32) (*TransactionReceipt, error) {
@@ -100,7 +114,7 @@ func (c History) BlockFeeReceipts(h *types.Header) ([]*TransactionReceipt, error
 	if len(receipts) == 0 {
 		return output, nil
 	}
-	price, err := c.store.BlockDAPrice(h.Hash())
+	price, err := c.receiptPrice(h)
 	if err != nil {
 		return nil, err
 	}

@@ -109,7 +109,7 @@ func (r *Record) RawSignatures() []NativeSignature {
 }
 
 func (r *ReplayRecord) signed(sigs []NativeSignature, keys []SigningKey, reveals []KeyRevealSidecar) Record {
-	out := Record{Header: r.Header, OriginalInput: r.OriginalInput, Signature: sigs[len(sigs)-1], SignerKeys: keys, KeyRevealWitnesses: reveals}
+	out := Record{Header: r.Header, DAGasPrice: r.DAGasPrice, OriginalInput: r.OriginalInput, Signature: sigs[len(sigs)-1], SignerKeys: keys, KeyRevealWitnesses: reveals}
 	if a, ok := r.Auction(); ok {
 		out.Open, out.Selection, out.Decision = a.Open, a.Selection, a.Decision
 		out.Winner = SignedBid{a.Winner.Bid, sigs[0], a.Winner.Descriptor}

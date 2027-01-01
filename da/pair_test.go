@@ -216,7 +216,7 @@ func TestInstalledSignatureJournal(t *testing.T) {
 		t.Fatal("expected auction record")
 	}
 	a.Open.PublicationPlan[0] ^= 1
-	history.records[1].ResultBody, err = a.Body()
+	history.records[1].ResultBody, err = a.Body(history.records[1].DAGasPrice)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -70,6 +70,7 @@ fn finalized_snapshot_normal() -> anyhow::Result<()> {
         &witness,
     )?;
     let da_price = native.price(&published);
+    assert_eq!(record.body.da_gas_price, da_price);
     let penalty_gwei = native.penalty_gwei();
     let effects = native.apply(
         &record.replay_inputs(),

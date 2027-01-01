@@ -74,7 +74,7 @@ func TestSigningRetirementRestart(t *testing.T) {
 	conflict := r
 	edited, _ := r.Auction()
 	edited.Open.OpenTime++
-	conflict.ResultBody, err = edited.Body()
+	conflict.ResultBody, err = edited.Body(r.DAGasPrice)
 	if err != nil {
 		t.Fatal(err)
 	}

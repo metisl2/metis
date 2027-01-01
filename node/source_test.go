@@ -233,7 +233,7 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	changed := input
 	edited, _ := changed.Auction()
 	edited.Selection.AuctionID[0] ^= 1
-	body, editErr := edited.Body()
+	body, editErr := edited.Body(changed.DAGasPrice)
 	if editErr != nil {
 		t.Fatal(editErr)
 	}

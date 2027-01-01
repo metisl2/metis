@@ -93,14 +93,14 @@ const records = rows.map((r, i) => {
   const header = tree(fields(0, 32, 33, 41, 49, 57, 89, 121, 153, 185));
   const block = hash(header, object("METIS_BLOCK_ID"));
   if (i < 4) assert.deepEqual(block, rows[i + 1].subarray(57, 89));
-  const bid = tree(fields(522, 554, 586, 594, 602, 634, 666));
-  const base = [part(0, 32), u(height), part(57, 89), part(317, 349), part(490, 498)];
+  const bid = tree(fields(530, 562, 594, 602, 610, 642, 674));
+  const base = [part(0, 32), u(height), part(57, 89), part(317, 349), part(498, 506)];
   const auth = [
     tree([
       ...base,
       Buffer.of(2),
-      part(586, 594),
-      part(522, 554),
+      part(594, 602),
+      part(530, 562),
       hash(object("METIS_BID_ID"), bid),
       hash(bid, object("METIS_BID_SIGN")),
     ]),
@@ -183,12 +183,12 @@ const layouts = Array.from({ length: 81 }, (_, k) => {
   return { cuts, batches };
 });
 for (const [cuts, q, length] of [
-  ["0000", 1988401, 1988423],
-  ["0010", 1988585, 1988629],
-  ["1111", 1989073, 1989183],
+  ["0000", 1988441, 1988463],
+  ["0010", 1988625, 1988669],
+  ["1111", 1989113, 1989223],
 ]) {
   const [{ L, Q, R }] = layouts[parseInt(cuts, 3)].batches;
-  assert.deepEqual([Q, R, L], [q, 1990966, length]);
+  assert.deepEqual([Q, R, L], [q, 1991006, length]);
 }
 // A separate unsigned codec example. Reuse three real preimages, with
 // the expected transition sequence specified independently of the rows.

@@ -360,8 +360,18 @@ fn scheduled_hub_backlog() -> Result<()> {
     Ok(())
 }
 
+// Single-height fixtures that have not published a successor share the
+// source archive's authenticated Genesis anchor.
+fn initial_source() -> Result<Anchor> {
+    let archive = Fixture::open("../../spec/testvectors/source-history.tar.gz".into(), None)?;
+    let authority = authority_file(&archive.read("authority.json")?)?;
+    let evidence = serde_json::from_slice(&archive.read("evidence.json")?)?;
+    authenticate(authority.as_json(), &evidence)
+}
+
 #[test]
 fn outbox_execution_checkpoints() -> Result<()> {
+    let published = initial_source()?;
     let v = execution_vector("penalty-transitions.json.gz")?;
     let expected: serde_json::Value = serde_json::from_str(include_str!(
         "../../../spec/testvectors/bridge/outbox-execution.json"
@@ -372,6 +382,7 @@ fn outbox_execution_checkpoints() -> Result<()> {
     let disabled = &v["Disabled"];
     let raw = field(disabled, "Record")?;
     let record = ReplayRecord::decode_canonical(&raw)?;
+    assert_eq!(record.body.da_gas_price, v["Price"].as_u64().unwrap());
     let context = |publication_plan| -> Result<_> {
         Ok(replay::ReplayContext {
             schedule: metis_protocol::ReplaySchedule::client(
@@ -384,7 +395,7 @@ fn outbox_execution_checkpoints() -> Result<()> {
             updated_source: None,
             projection: None,
             origin_storage_root: None,
-            da_price: serde_json::from_value(v["Price"].clone())?,
+            published: &published,
         })
     };
     assert!(field(&expected, "Disabled")?.is_empty());
@@ -807,6 +818,7 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
     use metis_protocol::normal::ReplayInputs;
     use ssz::Encode;
     let v = execution_vector(name)?;
+    let published = initial_source()?;
     let parent = common_head(&v["Parent"])?;
     let head = common_head(&v["Head"])?;
     let raw = |field: &str| serde_json::from_value::<Bytes>(v[field].clone());
@@ -816,6 +828,7 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
     let requests: Vec<Bytes> = serde_json::from_value(v["Requests"].clone())?;
     assert_eq!(requests[0][0], metis_protocol::bridge::OUTBOX_REQUEST_TYPE);
     let r = ReplayRecord::decode_canonical(&record)?;
+    assert_eq!(r.body.da_gas_price, v["Price"].as_u64().unwrap());
     assert_eq!(r.body.predicate(), predicate);
     assert_eq!(
         r.body.auction().unwrap().bid.execution_hash == alloy_primitives::keccak256(&header).0,
@@ -830,7 +843,7 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
         updated_source: Some(r.body.context.publication_plan),
         projection: None,
         origin_storage_root: None,
-        da_price: serde_json::from_value(v["Price"].clone()).unwrap(),
+        published: &published,
     };
     let (verified, block) = replay::verify(&parent, ctx(), &record, &witness, &header, &requests)?;
     assert_eq!(verified, head);
@@ -884,6 +897,7 @@ fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Res
 
 #[test]
 fn signed_open_parent_budget() -> Result<()> {
+    let published = initial_source()?;
     let fixtures = execution_vector("stale-open.json.gz")?;
     let samples = fixtures.as_array().unwrap();
     let expected = [(1, 0), (2, 0), (3, 1), (3, 2), (3, 3), (3, 4), (3, 5)];
@@ -910,7 +924,7 @@ fn signed_open_parent_budget() -> Result<()> {
             updated_source: None,
             projection: None,
             origin_storage_root: None,
-            da_price: 0,
+            published: &published,
         };
         let parent = &r.body.context.parent;
         let signed = replay::verify(parent, ctx(), &record, &witness, &header, &requests);
@@ -1045,7 +1059,7 @@ fn check(sample: &str, height: u64, public: &str) -> Result<()> {
         updated_source: None,
         projection: None,
         origin_storage_root: None,
-        da_price: price,
+        published: &anchor,
     };
     let record = read(&format!("{height}.ssz"))?;
     let verify = |raw: &[u8]| {
@@ -3305,7 +3319,7 @@ fn maximum_recovery_settlement() -> Result<()> {
                     (Bytes::new(), vec![])
                 };
                 if final_batch {
-                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_059_946));
+                    assert_eq!((h, signed.header.kind, original.len()), (6, 3, 1_059_954));
                 }
                 range.advance_signed(schedule, &original, &witness, &header, &requests, None)?;
                 Ok(())
@@ -3515,6 +3529,142 @@ fn source_normals() -> Result<()> {
 fn source_update_fees() -> Result<()> {
     let fees = history::read(Path::new("../../spec/testvectors/source-update-fees.json"))?;
     source_replay("source-history.tar.gz", Some(&fees))
+}
+
+#[test]
+fn historical_da_price() -> Result<()> {
+    use metis_da_blob::manifest::{MAX_BATCH_BYTES, visit_proven_stream};
+    use ssz::Encode;
+
+    let vectors = Path::new("../../spec/testvectors");
+    let groups = history::read(&vectors.join("da/price-history.json.gz"))?;
+    let archive = Fixture::open(vectors.join("source-history.tar.gz"), None)?;
+    let json =
+        |name| -> Result<serde_json::Value> { Ok(serde_json::from_slice(&archive.read(name)?)?) };
+    let authority = authority_file(&archive.read("authority.json")?)?;
+    let evidence = json("evidence.json")?;
+    let initial = authenticate(authority.as_json(), &evidence)?;
+    let start = || {
+        replay::RangeReplay::from_genesis(
+            genesis_head(&json("commitments.json")?, initial.time)?,
+            serde_json::from_value(json("manifest.json")?)?,
+            None,
+            authority.clone(),
+            &evidence,
+        )
+    };
+    let mut signed = start()?;
+    let mut parent = start()?.into_state();
+    let bytes = |v: &serde_json::Value| -> Result<Bytes> { Ok(serde_json::from_value(v.clone())?) };
+    let groups = groups.as_array().context("price batches")?;
+    assert_eq!(groups.len(), 2);
+    for (group, end) in groups.iter().zip([101, 103]) {
+        let manifest = &group["Manifest"];
+        assert_eq!(manifest["endHeight"], end);
+        assert_eq!(
+            bytes(&manifest["parentBlockId"])?.as_ref(),
+            signed.head().block_id
+        );
+        let mut state = parent.batch(metis_protocol::ProtocolVersion::V1, end)?;
+        let mut steps = group["Steps"].as_array().context("missing steps")?.iter();
+        let published = signed.parent_state()?.published.into();
+        visit_proven_stream(
+            &bytes(&group["Stream"])?,
+            published,
+            MAX_BATCH_BYTES,
+            |input, anchor| {
+                let step = steps.next().context("extra DA record")?;
+                let row = &step["Transition"];
+                let raw = bytes(&step["Signed"])?;
+                let record = ReplayRecord::decode_canonical(&raw)?;
+                let encoded = input.as_ssz_bytes();
+                assert_eq!(encoded, record.replay_inputs().as_ssz_bytes());
+                assert_eq!(encoded, bytes(&row["Replay"])?);
+                assert_eq!(input.header.parent_id, signed.head().block_id);
+                let h = input.header.height;
+                assert_eq!(anchor.is_some(), matches!(h, 1 | 100));
+                let witness = bytes(&row["Witness"])?;
+                let header = bytes(&row["Header"])?;
+                let requests: Vec<Bytes> = serde_json::from_value(row["Requests"].clone())?;
+                let source = row.get("Source");
+                if h >= 100 {
+                    let mut stale = input.clone();
+                    stale.body.da_gas_price += 1;
+                    let err = state.advance(stale, &witness, &header, &requests, source);
+                    assert_eq!(
+                        err.expect_err("accepted stale root").to_string(),
+                        "record differs from committed body"
+                    );
+
+                    // Each negative record has a fresh BodyRoot, BlockID and validator
+                    // signature. Both verifiers must reach the authenticated price check.
+                    let wrong = bytes(&step["WrongPrice"])?;
+                    let changed = ReplayRecord::decode_canonical(&wrong)?.replay_inputs();
+                    assert_ne!(changed.header.body_root, input.header.body_root);
+                    assert_ne!(changed.body.da_gas_price, input.body.da_gas_price);
+                    let full = signed.advance(&wrong, &witness, &header, &requests, source);
+                    let conditional = state.advance(changed, &witness, &header, &requests, source);
+                    for err in [full.err(), conditional.err()] {
+                        assert_eq!(
+                            err.expect("accepted false price").to_string(),
+                            "result DA gas price differs from authenticated parent"
+                        );
+                    }
+                }
+                let output = signed.advance(&raw, &witness, &header, &requests, source)?;
+                let recovered = state.advance_export(&serde_json::to_vec(row)?)?;
+                assert_eq!(output, recovered.block);
+                assert_eq!(signed.head(), state.head());
+                if h >= 100 {
+                    let (kind, price, e, count, charge) = match h {
+                        100 => (1, 35_499, 80, 2, 6_176_826),
+                        101 => (2, 13_941, 80, 0, 0),
+                        102 => (3, 13_941, 80, 0, 0),
+                        103 => (1, 13_941, 81, 1, 2_425_734),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(input.header.kind, kind);
+                    assert_eq!(input.body.da_gas_price, price);
+                    assert_eq!(state.head().e, e);
+                    assert_eq!(output.is_some(), count != 0);
+                    if let Some(block) = output {
+                        assert_eq!(block.environment.da_price, price);
+                        assert_eq!(block.results.len(), count);
+                        let candidate =
+                            Input::from_ssz_bytes(&record.original_input).expect("NORMAL input");
+                        assert_eq!(candidate.transactions.len(), count);
+                        let units = input
+                            .body
+                            .context
+                            .protocol_version
+                            .rules()?
+                            .da_envelope_units;
+                        for tx in &candidate.transactions {
+                            assert_eq!(metis_da_fees::meter(tx, units)? * price, charge);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        assert!(steps.next().is_none());
+        let shard = state.seal_shard()?;
+        assert_eq!(shard.post, signed.parent_state()?);
+        assert_eq!(
+            bytes(&manifest["lastBlockId"])?.as_ref(),
+            signed.head().block_id
+        );
+        assert_eq!(
+            bytes(&manifest["authListCommitment"])?.as_ref(),
+            shard.cumulative.auth.0
+        );
+        assert_eq!(
+            bytes(&manifest["replayCommitment"])?.as_ref(),
+            shard.cumulative.replay.0
+        );
+        parent = state.finish_batch()?;
+    }
+    Ok(())
 }
 
 fn source_replay(sample: &str, fees: Option<&serde_json::Value>) -> Result<()> {

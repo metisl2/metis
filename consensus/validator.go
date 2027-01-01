@@ -130,7 +130,7 @@ func (n *Auction) produceValidator(ctx context.Context, clock Clock, s *rolesign
 	if err = clock.WaitUntil(ctx, max(c.ExecutionTime, c.Parent.Time+c.Pacing)); err != nil {
 		return nil, err
 	}
-	r := protocol.Record{Validator: &protocol.ValidatorBuild{Context: c, Payload: payload}, OriginalInput: raw, SignerKeys: []protocol.SigningKey{s.Key()}, KeyRevealWitnesses: witnesses}
+	r := protocol.Record{DAGasPrice: n.DAPrice(), Validator: &protocol.ValidatorBuild{Context: c, Payload: payload}, OriginalInput: raw, SignerKeys: []protocol.SigningKey{s.Key()}, KeyRevealWitnesses: witnesses}
 	r.Header.Kind = uint8(protocol.Normal)
 	r.Header, err = n.Finalize(&r, transition.Native, transition.Execution, r.Decision, clock.Now())
 	if err != nil {

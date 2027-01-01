@@ -34,7 +34,7 @@ Competing or repeated whole-group publications are allowed. An accepted range ca
 
 | Proof Domain | Required inputs and outputs |
 | --- | --- |
-| Native Consensus | Verify the shared SSZ ResultBody and signed header, BlockID, winning Bid, Selection, bounded fault evidence and the signed decision window under the rules selected by the signed ExecutionTime. Verify the deterministic execution and native-state transition. |
+| Native Consensus | Verify the shared SSZ ResultBody and signed header, BlockID, winning Bid, Selection, bounded fault evidence and the signed decision window under the rules selected by the signed ExecutionTime. Recompute DAGasPrice from the authenticated parent, including for CL-only results. Verify the deterministic execution and native-state transition. |
 | CL SMT | Parent Root, Fine-Grained SSZ Key/Value/Empty/Batch Witness, All valid business additions and deletions → subsequent Root; Heap/FIFO, Parent native configuration / subsequent configuration, Native entity ID / creation and acceptance H, Nomination / registration and principal ledger, Cumulative, Bond, BidBalance and registered indices / irreversible Exit/Jail/Slash and direct credits / real capital conservation |
 | EL | Full historical execution Fork, all regular transactions, standard commitments, and execution fee differences (BaseFeePart settled per transaction with visibility), zero mixHash and parent-derived Coinbase across the header, EVM and execution commitment, independent DA Meter/pricing/actual deductions, independent Gas/transaction scope and actual results of system CALLs, parent FIFO/EIP-4895, actual EVM StateRoot |
 | EL→CL | Authorization for actual Hub management requests when enqueued, caller and source of payment, actual dequeue via EIP-7685, canonical CL authorization and ordered consumption, configuration for the next H, actual debits for accepted requests, refunds for rejected requests, payments, and the Outbox checkpoint. Keep every resulting state change atomic. |
@@ -61,7 +61,7 @@ According to §6.5.4, it must be proven that the real Solidity Proof/asset/Gener
 
 #### 7.2.1 Replay DA’s authoritative preimage
 
-SSZ Replay Record retains Open, winning Bid, Selection, original Candidate bytes, the shared ResultBody and ResultHeader. It preserves exact invalid bytes and bounded fault evidence. Authenticate source inputs and state access using the auxiliary History Witness.
+SSZ Replay Record retains Open, winning Bid, Selection, original Candidate bytes, the shared ResultBody including the full uint64 DAGasPrice, and ResultHeader. It preserves exact invalid bytes and bounded fault evidence. Authenticate source inputs and state access using the auxiliary History Witness.
 
 #### 7.2.2 Historical References and Long-Term Archives
 

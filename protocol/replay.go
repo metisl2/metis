@@ -49,7 +49,7 @@ func (r *ReplayRecord) EqualInputs(other *ReplayRecord) bool {
 	if len(r.OriginalInput) > MaxCandidateBytes || len(other.OriginalInput) > MaxCandidateBytes {
 		return false
 	}
-	if r.Header != other.Header {
+	if r.Header != other.Header || r.DAGasPrice != other.DAGasPrice {
 		return false
 	}
 	switch p := r.producer.(type) {
@@ -84,10 +84,10 @@ func (r *Record) ReplayInputs() (ReplayRecord, error) {
 		if len(r.Winner.Signature) != 0 || r.Open != (Open{}) || winner != (ReplayBid{}) || r.Selection != (Selection{}) || !r.Decision.Equal(AuctionDecision{}) {
 			return ReplayRecord{}, errProduction
 		}
-		replay.ResultBody = r.Validator.Body()
+		replay.ResultBody = r.Validator.Body(r.DAGasPrice)
 		return replay, nil
 	}
-	body, err := (AuctionBuild{r.Open, winner, r.Selection, r.Decision}).Body()
+	body, err := (AuctionBuild{r.Open, winner, r.Selection, r.Decision}).Body(r.DAGasPrice)
 	if err != nil {
 		return ReplayRecord{}, err
 	}

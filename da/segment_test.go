@@ -242,7 +242,7 @@ func emptyValidatorSuccessor(t *testing.T, last *protocol.Record, id common.Hash
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, auth, err := protocol.ReconstructReplay(header, protocol.ValidatorBuild{Context: c}.Body(), input)
+	r, auth, err := protocol.ReconstructReplay(header, protocol.ValidatorBuild{Context: c}.Body(last.DAGasPrice), input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func emptyValidatorSuccessor(t *testing.T, last *protocol.Record, id common.Hash
 func checkExpandedLimit(t *testing.T, records [][]byte) {
 	t.Helper()
 	parent, policy := bindExpandedRecords(t, records, nil)
-	// V1 Validator NORMAL with no transactions or reveals uses a 522-byte
+	// V1 Validator NORMAL with no transactions or reveals uses a 530-byte
 	// SSZ prefix, two four-byte list offsets and a four-byte Record extent.
 	for _, tc := range []struct {
 		name    string
@@ -269,8 +269,8 @@ func checkExpandedLimit(t *testing.T, records [][]byte) {
 		restart bool
 	}{
 		{"full", 0, 16, false},
-		{"one byte short", 533, 16, false},
-		{"one more Validator", 534, 17, false},
+		{"one byte short", 541, 16, false},
+		{"one more Validator", 542, 17, false},
 		{"restart at limit", 0, 16, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -452,7 +452,7 @@ func checkSegmentVector(t *testing.T, name string, value []byte) {
 func TestMaximumRecoveryCarriers(t *testing.T) {
 	records := testarchive.Records(t, "../spec/testvectors/requests/TestMaximumRecoveryRecords.json")
 	raw := records[len(records)-1]
-	if len(raw) != 1059946 {
+	if len(raw) != 1059954 {
 		t.Fatalf("maximum record: %d", len(raw))
 	}
 	for _, wire := range records {
@@ -555,8 +555,8 @@ func TestDAPublicationRange(t *testing.T) {
 		t.Fatal(ok, err)
 	}
 	m.EndExecutionTime = 999
-	// The smallest V1 replay input is a 522-byte Validator record.
-	m.EndHeight = 63_294 // floor((33,292,288 - 8) / (522 + 4)) + 1
+	// The smallest V1 replay input is a 530-byte Validator record.
+	m.EndHeight = 62_346 // floor((33,292,288 - 8) / (530 + 4)) + 1
 	if ok, err := m.MatchPublication(t.Context(), schedule, genesisPublished, load); ok || err != nil {
 		t.Fatal(ok, err)
 	}

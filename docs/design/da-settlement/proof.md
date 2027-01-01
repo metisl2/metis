@@ -32,7 +32,7 @@ State proofs start from the parent anchor in §9 and its Witness. Reconstruct ea
 
 | Proof Scope | Action that must be verified |
 |---|---|
-| Validator NORMAL | Prove complete empty eligibility at signed OpenTime, the parent Validator signature and Coinbase, context-bound original payload, zero price and reward, full NORMAL execution and ordered PoP obligations. |
+| Validator NORMAL | Prove complete empty eligibility at signed OpenTime, the parent Validator signature and Coinbase, context-bound original payload, zero winning bid and reward, full NORMAL execution and ordered PoP obligations. |
 | CL General | H/E continuity, historical role/parent configuration, BuildContext and, for auctions, Open, eligibility of the selected Bid, Selection and Open commitments through the Result body, actual recovery round and derived signature obligations, deterministic time constraints, read-only qualification of every registered parent member at the signed Open time, bounded resources, Keccak-256 SMT root conversion (including standard SSZ SHA-256 ValueRoot) |
 | NORMAL | Apply every pending EL transition in `(parentEL.timestamp, T_exec]` in activation order before standard preprocessing. Authenticate each predecessor, code hash and state update, and charge combined resources. Execute the eight stages under the scheduled fork. Check parent pricing, DA metering and prepayment, zero mixHash, parent beneficiary, base and priority fees, gas, system calls, FIFO/EIP-4895, Hub and Outbox EIP-7685 bytes, custody, successor configuration and both roots. |
 | NO_REVEAL | Valid public Open and Selection, historical authorization rulings, actual windows, T_cons/Jail, debit of the actual winning price and permitted CL-only transitions. Inherit EL, Outbox, and L1Anchor |
@@ -335,8 +335,8 @@ Use the [rebuild procedure](../../development.md#rebuild-native-proof-inputs) an
 
 | Index in `spec/testvectors/da/` | Archive in `spec/testvectors/settlement-capacity/` | Batch, zero-based Blob positions in file, L/Q/R (bytes) |
 |---|---|---|
-| [proof-inputs-maximum.json](../../../spec/testvectors/da/proof-inputs-maximum.json) | [maximum-recovery-history.tar.gz](../../../spec/testvectors/settlement-capacity/maximum-recovery-history.tar.gz) | H6, `[0,9)`, 1,049,028 / 1,049,006 / 1,049,392 |
-| [proof-inputs-capacity.json](../../../spec/testvectors/da/proof-inputs-capacity.json) | [history.tar.gz](../../../spec/testvectors/settlement-capacity/history.tar.gz) | H1–39, `[0,133)`, 17,231,360 / 17,230,942 / 17,249,075; H40, `[133,134)`, 423 / 437 / 824 |
+| [proof-inputs-maximum.json](../../../spec/testvectors/da/proof-inputs-maximum.json) | [maximum-recovery-history.tar.gz](../../../spec/testvectors/settlement-capacity/maximum-recovery-history.tar.gz) | H6, `[0,9)`, 1,049,036 / 1,049,014 / 1,049,400 |
+| [proof-inputs-capacity.json](../../../spec/testvectors/da/proof-inputs-capacity.json) | [history.tar.gz](../../../spec/testvectors/settlement-capacity/history.tar.gz) | H1–39, `[0,133)`, 17,231,360 / 17,230,942 / 17,249,075; H40, `[133,134)`, 428 / 445 / 832 |
 
 **Trust inputs.** Pin the deployment, network, Settlement and Registry instances, Ethereum genesis, source authority, approved program and full activation table independently of the worker. For these fixtures use `history-route.json`, `source/{manifest,authority,commitments,evidence}.json` and the registration in `{Range}.accepted.json`. Authenticate the initial L1 view, Genesis head and each successor before using it. The H6 case needs the preceding `parent-0` acceptance and signed H1–5. Supply production finality and registration proofs independently; the public archives contain selected development evidence.
 
@@ -418,6 +418,8 @@ The Publisher may archive or publish independently while DA, State, signature an
 ### 10.1 Validation and Replaceable Witness During Production
 
 Under Main Specification §1.6 the L1Anchor binds a single Ethereum observation. Its fields include the Beacon block root and slot, execution hash and number, state root, timestamp, base fee, Blob base fee, fork version and domain. Verify the initial anchor before the first L2 height. Before signing an Open the Validator independently authenticates the parent, the UPDATE or INHERIT choice and the candidate against Ethereum consensus and execution finality. The Sequencer independently checks that source and candidate pre-execution before signing its Bid. Every replay verifies the actual signed plan.
+
+For each H > 0, State authenticates the DA parameters and Published Anchor at H−1, derives [DAGasPrice](../protocol/execution.md#39-parent-state-l1-cost-pricing-native-parameters-and-l1anchor-updates) and checks the ResultBody field before any CL-only exit. A matching DA fold and valid signatures alone cannot establish pricing. Apply the derived price to NORMAL transactions even when the block publishes an UPDATE.
 
 INHERIT may retain an anchor indefinitely. An UPDATE must advance both the finalized Beacon slot and the execution block number. It may skip intervening blocks. Derive fees from the authenticated execution header under its historical fork. Reject a mix of fields from different headers, self-reported RPC prices, optimistic or forced updates and committee evidence without an authenticated starting point.
 

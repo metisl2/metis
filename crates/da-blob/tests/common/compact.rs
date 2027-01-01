@@ -1,7 +1,7 @@
 // Independent byte projection for signed fixture comparisons. Offsets refer
 // to canonical replay SSZ, including the two union selectors.
 pub fn project(r: &[u8], prior: Option<u8>) -> Vec<u8> {
-    let tag = r[32] | (r[489] << 2);
+    let tag = r[32] | (r[497] << 2);
     let offset = u32::from_le_bytes(r[189..193].try_into().unwrap()) as usize;
     let mut out = vec![tag];
     if prior.is_none() {
@@ -12,25 +12,25 @@ pub fn project(r: &[u8], prior: Option<u8>) -> Vec<u8> {
     if matches!(prior, None | Some(1)) {
         out.extend(&r[381..413]);
     }
-    for range in [193..225, 421..437, 445..485, 89..121] {
+    for range in [193..225, 421..437, 445..485, 489..497, 89..121] {
         out.extend(&r[range]);
     }
     if tag == 5 {
         out.extend(&r[121..153]);
         out.extend(&r[41..49]);
     } else {
-        for range in [490..498, 586..602, 522..554, 634..666] {
+        for range in [498..506, 594..610, 530..562, 642..674] {
             out.extend(&r[range]);
         }
         if tag == 2 {
-            out.extend(&r[670..710]);
+            out.extend(&r[678..718]);
         }
-        for range in [774..782, 790..798, 41..49] {
+        for range in [782..790, 798..806, 41..49] {
             out.extend(&r[range]);
         }
         if tag == 3 {
-            out.push(r[798]);
-            out.extend(&r[804..offset]);
+            out.push(r[806]);
+            out.extend(&r[812..offset]);
         }
     }
     out.extend(&r[offset..]);

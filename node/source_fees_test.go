@@ -150,7 +150,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		if height >= firstFeeHeight {
 			check := &cases[height-firstFeeHeight]
 			publishes := record.Open.PublicationPlan != signed.source.parentRoot
-			if signed.source.parent.Number != check.parentAnchor || publishes != check.publishes {
+			if inputs.DAGasPrice != check.price || signed.source.parent.Number != check.parentAnchor || publishes != check.publishes {
 				t.Fatalf("H%d has unexpected parent or publication plan", height)
 			}
 			if output != "" {
@@ -279,12 +279,34 @@ func TestSourceUpdateFees(t *testing.T) {
 			edit func() error
 		}{
 			{"missing", func() error { return signed.cl.Delete(key) }},
-			{"invalid", func() error { return signed.cl.Put(key, []byte{1}) }},
+			{"short", func() error { return signed.cl.Put(key, []byte{1}) }},
+			{"long", func() error { return signed.cl.Put(key, make([]byte, 9)) }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if err := tc.edit(); err != nil {
 					t.Fatal(err)
 				}
+				var tx *metisrpc.FeeReceipt
+				var block []*metisrpc.FeeReceipt
+				if err := client.CallContext(t.Context(), &tx, "eth_getTransactionReceipt", check.txHash); err != nil || !reflect.DeepEqual(tx, want) {
+					t.Fatalf("transaction fallback: %+v, %v", tx, err)
+				}
+				if err := client.CallContext(t.Context(), &block, "eth_getBlockReceipts", ref); err != nil || !reflect.DeepEqual(block, []*metisrpc.FeeReceipt{want}) {
+					t.Fatalf("block fallback: %+v, %v", block, err)
+				}
+				replayKey := storage.ReplayKey(check.head.H)
+				original, err := signed.cl.Get(replayKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := signed.cl.Delete(replayKey); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := signed.cl.Put(replayKey, original); err != nil {
+						t.Error(err)
+					}
+				})
 				for _, call := range []struct {
 					method string
 					arg    common.Hash
@@ -302,8 +324,7 @@ func TestSourceUpdateFees(t *testing.T) {
 				if err := signed.cl.Put(key, price); err != nil {
 					t.Fatal(err)
 				}
-				var tx *metisrpc.FeeReceipt
-				var block []*metisrpc.FeeReceipt
+				tx, block = nil, nil
 				if err := client.CallContext(t.Context(), &tx, "eth_getTransactionReceipt", check.txHash); err != nil || !reflect.DeepEqual(tx, want) {
 					t.Fatalf("transaction receipt after restoring the price: %+v, %v", tx, err)
 				}

@@ -11,6 +11,7 @@ import { batchID, metadataCommitment, decodeManifest, encodeManifest } from "./m
 import { parseProtocolJSON } from "./protocol-json.mjs";
 
 for (const name of [
+  "result-body",
   "merkle-group",
   "manifest-abi",
   "compact",
@@ -21,7 +22,8 @@ for (const name of [
 ]) {
   test(`generator reproduces ${name}.json byte for byte`, () => {
     const cwd = new URL("../../spec/testvectors/", import.meta.url);
-    const expected = readFileSync(new URL(`da/${name}.json`, cwd));
+    const path = name === "result-body" ? "result-body.json" : `da/${name}.json`;
+    const expected = readFileSync(new URL(path, cwd));
     const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], {
       cwd,
       maxBuffer: expected.length,

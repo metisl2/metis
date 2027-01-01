@@ -269,8 +269,13 @@ func signedReveals(witnesses []protocol.KeyRevealSidecar) revealCheck {
 	}
 }
 
+var ErrDAGasPrice = errors.New("result DA gas price differs from authenticated parent")
+
 func (n Round) Evaluate(ctx context.Context, r *protocol.Record) (state.BidState, *execution.Candidate, protocol.AuctionDecision, error) {
 	var zero state.BidState
+	if r.DAGasPrice != n.DAPrice() {
+		return zero, nil, protocol.AuctionDecision{}, invalidDecision{ErrDAGasPrice}
+	}
 	if r.Validator != nil {
 		replay, err := r.ReplayInputs()
 		if err != nil {

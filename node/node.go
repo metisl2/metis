@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math/big"
 	"os"
@@ -238,6 +239,10 @@ func (n *Node) publishInstalledView() error {
 }
 
 func (n *History) ExecutionHeight() uint64 { return n.head.E }
+
+func (n *History) RecoverDAPrice(h *types.Header) (uint64, error) {
+	return n.Records().NormalDAPrice(h)
+}
 
 func (n *History) ExecutionChain() execution.Chain {
 	return execution.NewChain(n, storage.NewExecution(n.el, n.cl), n.openExecutionStateContext, n.image.Execution.Number, n.image.Schedule)
@@ -746,7 +751,7 @@ func (n *History) NativeAtHead(h protocol.Head) (state.BidState, error) {
 	return (&consensus.Witness{Parent: h, NativeValues: native.Values, Proof: native.Proof}).NativeParent(n.image)
 }
 
-func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candidate) error {
+func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candidate, price uint64) error {
 	before, err := n.openExecutionState(n.head.ExecutionRoot)
 	if err != nil {
 		return err
@@ -755,7 +760,7 @@ func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Ca
 	if err != nil {
 		return err
 	}
-	flows, err := chainview.ComputeVaultFlows(n.image, before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei, c.Rewards, c.ExecutionRequests)
+	flows, err := chainview.ComputeVaultFlows(n.image, before, after, c.Block, c.Receipts, price, n.native.Custody.PendingPenaltyGwei, c.Rewards, c.ExecutionRequests)
 	if err != nil {
 		return err
 	}
@@ -783,10 +788,10 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 		if err := n.archiveKeyReveals(rows, c, next.head.H); err != nil {
 			return err
 		}
-		if err := n.archiveVaultFlows(rows, c); err != nil {
+		if err := n.archiveVaultFlows(rows, c, replay.DAGasPrice); err != nil {
 			return err
 		}
-		if err := storage.ArchiveExecution(rows, c.Block, c.ExecutionRequests, n.daPrice()); err != nil {
+		if err := storage.ArchiveExecution(rows, c.Block, c.ExecutionRequests, replay.DAGasPrice); err != nil {
 			return err
 		}
 	} else if c := next.effect.Opening(); c != nil {
@@ -928,9 +933,27 @@ func (n *Node) restoreHead() error {
 	// Eligibility belongs to the parent at OpenTime. The installed state
 	// may already have changed the roster or jailed the last member.
 	eligible := -1
+	// Rebuild only derived prices for NORMALs actually reverified on startup.
+	// Apply repairs after the replay reaches the independently published head.
+	prices := n.cl.NewBatch()
+	defer prices.Close()
+	var priceErr error
+	store := storage.NewExecution(n.el, n.cl)
 	if err = n.working().replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
+		}
+		if c := next.effect.Block(); priceErr == nil && c != nil && len(c.Block.Transactions()) != 0 {
+			hash := c.Block.Hash()
+			price, readErr := store.BlockDAPrice(hash)
+			if readErr != nil && !errors.Is(readErr, storage.ErrDAPriceUnavailable) {
+				priceErr = readErr
+				return
+			}
+			if readErr != nil || price != r.DAGasPrice {
+				slog.Warn("Rebuilding DA price index from verified NORMAL", "height", next.head.H, "block", hash, "indexed", price, "verified", r.DAGasPrice, "error", readErr)
+				priceErr = storage.PutDAPrice(prices, hash, r.DAGasPrice)
+			}
 		}
 	}); err != nil {
 		return err
@@ -940,6 +963,14 @@ func (n *Node) restoreHead() error {
 	}
 	if n.head != published {
 		return errors.New("stored head differs from replay")
+	}
+	if priceErr != nil {
+		return priceErr
+	}
+	if prices.ValueSize() != 0 {
+		if err := prices.Write(); err != nil {
+			return err
+		}
 	}
 	if eligible >= 0 {
 		n.runtime.metrics.LastEligible.WithLabelValues().Set(float64(eligible))

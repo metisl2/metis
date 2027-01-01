@@ -20,9 +20,10 @@ import (
 )
 
 type compactCases struct {
-	Same, Split     hexutil.Bytes
-	SSZ             []hexutil.Bytes
-	CandidateLimits []struct {
+	ReplayCommitment, AuthListCommitment common.Hash
+	Same, Split                          hexutil.Bytes
+	SSZ                                  []hexutil.Bytes
+	CandidateLimits                      []struct {
 		Limit uint64
 		Valid bool
 	}
@@ -210,10 +211,10 @@ func TestCompactBudgets(t *testing.T) {
 		limit, calls int
 		want         string
 	}{
-		{1988400, 0, "batch compact byte budget exceeded"},
-		{1988401, 0, "batch expanded byte budget exceeded"},
-		{1990965, 0, "batch expanded byte budget exceeded"},
-		{1990966, 5, ""},
+		{1988440, 0, "batch compact byte budget exceeded"},
+		{1988441, 0, "batch expanded byte budget exceeded"},
+		{1991005, 0, "batch expanded byte budget exceeded"},
+		{1991006, 5, ""},
 	} {
 		calls := 0
 		err := visitCompactSegments(single, tc.limit-8, genesisPublished, func([]byte, []byte, int, bool) error { calls++; return nil })
@@ -228,10 +229,10 @@ func TestCompactBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, err := Unpack(blobs, int(m.EncodedLength))
-	if err != nil || !bytes.Equal(s, v.Split) || len(s) != 942 || len(v.Same) != 768 {
+	if err != nil || !bytes.Equal(s, v.Split) || len(s) != 958 || len(v.Same) != 784 {
 		t.Fatal(len(s), err)
 	}
-	if m.ReplayCommitment != common.HexToHash("0x5c6b9e25def0976c045aa5e5bfc3eccf8a521edbcab2f576a0d5ddf06c625af5") || m.AuthListCommitment != common.HexToHash("0x525cf4d6a80158c8c63c760403a95d1a7090e3ab0b5b54086a7bfe587bf4ff7a") {
+	if m.ReplayCommitment != v.ReplayCommitment || m.AuthListCommitment != v.AuthListCommitment {
 		t.Fatal(m)
 	}
 	for _, s := range [][]byte{v.Same, v.Split, v.Frames.Valid} {
@@ -267,8 +268,8 @@ func TestCompactBudgets(t *testing.T) {
 		limit, calls int
 		which        string
 	}{
-		{v.Same, 1632, 2, ""}, {v.Split, 1632, 2, ""}, {v.Same, 1631, 0, "expanded"}, {v.Split, 1631, 1, "expanded"},
-		{v.Same, 745, 0, "compact"}, {v.Same, 746, 0, "expanded"}, {v.Split, 897, 1, "compact"},
+		{v.Same, 1648, 2, ""}, {v.Split, 1648, 2, ""}, {v.Same, 1647, 0, "expanded"}, {v.Split, 1647, 1, "expanded"},
+		{v.Same, 761, 0, "compact"}, {v.Same, 762, 0, "expanded"}, {v.Split, 913, 1, "compact"},
 	} {
 		count := 0
 		err := visitCompactSegments(tc.body[4:len(tc.body)-4], tc.limit-8, genesisPublished, func([]byte, []byte, int, bool) error { count++; return nil })
@@ -276,7 +277,7 @@ func TestCompactBudgets(t *testing.T) {
 			t.Fatal(tc.limit, count, err)
 		}
 	}
-	for _, offset := range []int{2, 6, 14, 22, 451, 455} {
+	for _, offset := range []int{2, 6, 14, 22, 459, 463} {
 		s := bytes.Clone(v.Same[4 : len(v.Same)-4])
 		s[offset] ^= 0x80
 		if err := visitCompactSegments(s, MaxBatchBytes, genesisPublished, func([]byte, []byte, int, bool) error { t.Fatal("early callback", offset); return nil }); err == nil {
@@ -630,24 +631,24 @@ func TestCompactSegmentLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Leave enough room for the record and all but (extra) Anchor bytes.
-		b.segmentExpanded = MaxSegmentBytes - (4 + 804 + 252) + extra
+		b.segmentExpanded = MaxSegmentBytes - (4 + 812 + 252) + extra
 		second, err := b.admit(2, source.wire[1], v1Schedule, false, nil, source.anchor)
-		if err != nil || second == nil || len(second.compact) != []int{305, 457}[extra] || len(second.anchor) != 252 || b.published != source.Anchors[1].Root {
+		if err != nil || second == nil || len(second.compact) != []int{313, 465}[extra] || len(second.anchor) != 252 || b.published != source.Anchors[1].Root {
 			t.Fatal("UPDATE did not select the correct Segment prefix", extra, err)
 		}
-		b.total = MaxBatchBytes - 8 - (4 + 804 + 252) + extra
+		b.total = MaxBatchBytes - 8 - (4 + 812 + 252) + extra
 		second, err = b.admit(2, source.wire[1], v1Schedule, false, nil, source.anchor)
 		if err != nil || (second != nil) != (extra == 0) || b.published != source.Anchors[1].Root {
 			t.Fatal("UPDATE incorrectly reserved Batch capacity", extra, err)
 		}
 	}
 	v := compactVectors(t)
-	// Two predicate-1 records with a shared 804-byte canonical prefix.
+	// Two predicate-1 records with a shared 812-byte canonical prefix.
 	for _, extra := range []int{0, 1} {
 		first, next := bytes.Clone(v.Matrix[8].First), bytes.Clone(v.Matrix[9].Next)
 		binary.LittleEndian.PutUint64(first[265:], 8<<20)
 		binary.LittleEndian.PutUint64(next[81:], 8<<20)
-		n := MaxSegmentBytes/2 - 4 - 804
+		n := MaxSegmentBytes/2 - 4 - 812
 		s := uncompressedSegment(t, append(first, make([]byte, n)...), append(next, make([]byte, n+extra)...))
 		calls := 0
 		err := visitCompactSegments(s, MaxBatchBytes, matrixPublished, func([]byte, []byte, int, bool) error { calls++; return nil })

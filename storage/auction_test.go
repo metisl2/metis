@@ -18,7 +18,7 @@ func TestBidJournalLifecycle(t *testing.T) {
 	var auction protocol.AuctionBuild
 	r.Header.Height = 2
 	auction.Open = protocol.Open{Height: 2, Attempt: 2}
-	body, bodyErr := auction.Body()
+	body, bodyErr := auction.Body(0)
 	if bodyErr != nil {
 		t.Fatal(bodyErr)
 	}

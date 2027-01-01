@@ -44,8 +44,11 @@ func feePriceKey(block common.Hash) []byte {
 }
 
 func (s Execution) BlockDAPrice(block common.Hash) (uint64, error) {
-	b, err := s.cl.Get(feePriceKey(block))
-	if err != nil || len(b) != 8 {
+	b, err := ReadRequired(s.cl, feePriceKey(block))
+	if err != nil && !errors.Is(err, ErrMissingRow) {
+		return 0, fmt.Errorf("read DA price for %s: %w", block, err)
+	}
+	if len(b) != 8 {
 		return 0, ErrDAPriceUnavailable
 	}
 	return binary.BigEndian.Uint64(b), nil
@@ -183,7 +186,6 @@ type ReceiptRecord struct {
 	Receipt       *types.Receipt
 	GasUsed       uint64
 	FirstLogIndex uint
-	DAGasPrice    uint64
 }
 
 // Receipt locates the transaction in the canonical block and reads its receipt inputs.
@@ -197,11 +199,11 @@ func (s Execution) Receipt(hash common.Hash, published uint64) (*ReceiptRecord, 
 	if err != nil {
 		return nil, ErrIndexedReceiptUnavailable
 	}
-	price, err := s.BlockDAPrice(blockHash)
-	if err != nil {
-		return nil, err
-	}
-	return &ReceiptRecord{Header: header, TxIndex: index, Tx: tx, Receipt: receipt, GasUsed: position.GasUsed, FirstLogIndex: position.LogIndex, DAGasPrice: price}, nil
+	return &ReceiptRecord{Header: header, TxIndex: index, Tx: tx, Receipt: receipt, GasUsed: position.GasUsed, FirstLogIndex: position.LogIndex}, nil
+}
+
+func PutDAPrice(rows ethdb.KeyValueWriter, block common.Hash, price uint64) error {
+	return rows.Put(feePriceKey(block), binary.BigEndian.AppendUint64(nil, price))
 }
 
 // ArchiveExecution stores block-scoped Metis inputs with the signed CL record.
@@ -210,7 +212,7 @@ func ArchiveExecution(rows ethdb.KeyValueWriter, block *types.Block, requests []
 		return err
 	}
 	if len(block.Transactions()) != 0 {
-		return rows.Put(feePriceKey(block.Hash()), binary.BigEndian.AppendUint64(nil, price))
+		return PutDAPrice(rows, block.Hash(), price)
 	}
 	return nil
 }

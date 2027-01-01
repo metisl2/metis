@@ -71,6 +71,9 @@ func (round Round) ReplayConditional(ctx context.Context, r *protocol.ReplayReco
 	if r.Header.Kind == 0 {
 		return Successor{}, errors.New("unsigned draft result kind")
 	}
+	if r.DAGasPrice != round.DAPrice() {
+		return Successor{}, ErrDAGasPrice
+	}
 	if r.IsValidator() {
 		native, c, err := round.evaluateValidator(ctx, r, (*state.RequestContext).ReplayKeyReveals)
 		if err != nil {
