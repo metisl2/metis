@@ -115,7 +115,7 @@ func TestHaltedInputExport(t *testing.T) {
 	// A persisted halt must win even before accessing the Prepared archive.
 	var out bytes.Buffer
 	archive := filepath.Join(dir, "absent")
-	err = Build(t.Context(), &out, archive, dir, source, "", 1, 0, false, false)
+	err = Build(t.Context(), &out, archive, dir, source, "", da.CollectionPolicy{Through: 1}, false)
 	if !errors.Is(err, consensus.ErrSafetyHalt) || out.Len() != 0 {
 		t.Fatalf("collection after halt produced %d bytes, error %v", out.Len(), err)
 	}

@@ -43,7 +43,7 @@ until [[ -s "$work/admin" ]] && node tools/da/derive.mjs "$work/route.json" "$wo
 done
 node=$(cat "$work/admin")
 jq -n --arg url "$node" --arg path "$work/archive" --arg config "$cfg" --arg permission "$permit" \
- '{Node:$url,Archive:$path,Listen:"127.0.0.1:0",Duration:"2s",MinFreeBytes:1073741824,MaxPendingBatches:1,Publisher:{Config:$config,Permission:$permission}}' > "$work/da.json"
+ '{Node:$url,Archive:$path,Listen:"127.0.0.1:0",MaxCollectDuration:"2s",MinFreeBytes:1073741824,MaxPendingBatches:1,Publisher:{Config:$config,Permission:$permission}}' > "$work/da.json"
 "$bin" tx init --config "$cfg"
 combined(){
   : > "$work/listen"
@@ -114,7 +114,7 @@ included 3
 jq -e '(.BlobVersionedHashes|length)>6' "$work/3.batch.json"
 stop_builder
 : > "$work/listen"
-"$bin" builder run --node "$node" --network "$work/source" --route "$work/route.json" --archive "$work/archive" --listen 127.0.0.1:0 --duration 2s > "$work/listen" &
+"$bin" builder run --node "$node" --network "$work/source" --route "$work/route.json" --archive "$work/archive" --listen 127.0.0.1:0 --max-collect-duration 2s > "$work/listen" &
 builder=$!
 listen
 advance 4

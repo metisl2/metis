@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -157,7 +160,7 @@ func TestSelectedBacklog(t *testing.T) {
 	}
 }
 
-func serveSelected(t *testing.T, live *Live) (string, context.CancelFunc, <-chan error) {
+func serveSelected(t *testing.T, live *Live, a *da.Archive) (string, context.CancelFunc, <-chan error) {
 	t.Helper()
 	stop, shutdown := context.WithCancel(t.Context())
 	t.Cleanup(shutdown)
@@ -165,7 +168,7 @@ func serveSelected(t *testing.T, live *Live) (string, context.CancelFunc, <-chan
 	defer func() { _ = rd.Close() }()
 	done := make(chan error, 1)
 	go func() {
-		err := ServeOnline(stop, nil, "127.0.0.1:0", "", wr, live)
+		err := ServeOnline(stop, a, "127.0.0.1:0", "", wr, live)
 		_ = wr.CloseWithError(err)
 		done <- err
 	}()
@@ -174,6 +177,66 @@ func serveSelected(t *testing.T, live *Live) (string, context.CancelFunc, <-chan
 		t.Fatal(err)
 	}
 	return strings.TrimSpace(addr), shutdown, done
+}
+
+func TestBuilderCollectionStatus(t *testing.T) {
+	raw, err := os.ReadFile("../../spec/testvectors/normal.ssz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := protocol.DecodeRecord(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := da.OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	addr, shutdown, done := serveSelected(t, NewLive(a), a)
+	defer func() {
+		shutdown()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	status := func() *da.CollectionStatus {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		body, err := ReadObject(ctx, "http://"+addr+"/builder/status", 4096)
+		var got struct {
+			API        string
+			Collection *da.CollectionStatus
+		}
+		if err != nil || json.Unmarshal(body, &got) != nil || got.API != "Running" {
+			t.Fatal("builder status", string(body), err)
+		}
+		return got.Collection
+	}
+	schedule, err := protocol.NewSchedule(protocol.ProtocolV1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: 17 * time.Minute}
+	var first time.Time
+	p, err := a.Collect(t.Context(), r.Open.Parent, da.SettlementTarget{}, schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
+		s := status()
+		if h == 1 {
+			if s != nil {
+				t.Fatal("idle collection started a timer", s)
+			}
+			return raw, nil
+		}
+		if s == nil || s.StartHeight != 1 || s.EndHeight != 1 || s.Deadline.Sub(s.CollectionStartedAt) != policy.MaxWait {
+			t.Fatal("missing H1 collection while waiting for H2", s)
+		}
+		first = s.CollectionStartedAt
+		return nil, nil
+	})
+	if err != nil || first.IsZero() || !p.CollectionStartedAt.Equal(first) || status() != nil {
+		t.Fatal("expected H1 to leave active status at handoff", err)
+	}
 }
 
 type blobReader struct {
@@ -224,7 +287,7 @@ func TestSelectedBlobPosition(t *testing.T) {
 				errors.Is(err, da.ErrBlobMismatch) != (tc.read == nil) {
 				t.Errorf("second blob: %v", err)
 			}
-			addr, shutdown, done := serveSelected(t, live)
+			addr, shutdown, done := serveSelected(t, live, nil)
 			defer func() {
 				shutdown()
 				if err := <-done; err != nil {
@@ -271,7 +334,7 @@ func TestDrainSelectedReader(t *testing.T) {
 	if err := live.Extend(c, nil, time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	addr, shutdown, done := serveSelected(t, live)
+	addr, shutdown, done := serveSelected(t, live, nil)
 	if h := live.Health(); !h.Ready || h.API != "Running" || h.Publisher != "Running" {
 		t.Fatal(h)
 	}

@@ -3,7 +3,6 @@ package main
 
 import (
 	"errors"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/spf13/cobra"
@@ -39,10 +38,15 @@ func builderBuildCommand() *cobra.Command {
 	route := f.String("route", "", "approved Ethereum settlement route")
 	next := f.Bool("next", false, "build only the first Batch after the current Accepted anchor")
 	plain := f.Bool("none", false, "encode uncompressed NONE segments")
-	duration := f.Duration("duration", time.Minute, "maximum collecting time per Batch")
+	collection := collectionFlags(cmd, true)
 	cli.RequireFlags(cmd, "archive", "network", "datadir", "through", "route")
 	cmd.RunE = cli.WithSignals(func(cmd *cobra.Command, _ []string) error {
-		return dabuilder.Build(cmd.Context(), cmd.OutOrStdout(), *db, *dir, *network, *route, *through, *duration, !*plain, *next)
+		policy, err := collection()
+		if err != nil {
+			return err
+		}
+		policy.Through, policy.Compress = *through, !*plain
+		return dabuilder.Build(cmd.Context(), cmd.OutOrStdout(), *db, *dir, *network, *route, policy, *next)
 	})
 	return cmd
 }

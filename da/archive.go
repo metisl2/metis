@@ -48,9 +48,9 @@ func (t SettlementTarget) Key() string {
 
 type pendingFreeze struct {
 	Prepared
+	batchEncoding
 	Target        SettlementTarget
 	KeepSelection bool
-	Compress      bool
 }
 
 type Prepared struct {
@@ -577,7 +577,7 @@ func stageCarrier(tx ethdb.Batch, id common.Hash, blobs []kzg4844.Blob, o genesi
 }
 
 // Validate an existing freeze before persisting a new sealing intent. The
-// compression setting survives loss of the metadata and its original PreparedAt.
+// encoding settings survive loss of the metadata and its original PreparedAt.
 func (a *Archive) checkFreeze(id common.Hash, parent protocol.Head) (previouslyFrozen bool, err error) {
 	if err := a.checkWitnessOpen(id); err != nil {
 		return false, err
@@ -633,11 +633,11 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	if records[0].BuildContext().Parent != parent {
 		return Prepared{}, errUnusableArtifact
 	}
-	intent := pendingFreeze{Prepared: p, Target: active.Target, KeepSelection: active.keepSelection, Compress: active.Compress}
+	intent := pendingFreeze{Prepared: p, Target: active.Target, KeepSelection: active.keepSelection, batchEncoding: active.batchEncoding}
 	previouslyFrozen, err := a.checkFreeze(id, parent)
 	if err == nil && previouslyFrozen {
-		// Equal bytes can result from different preferences when NONE wins.
-		intent.Compress, err = a.repairCompression(id)
+		// Different targets and compression preferences can yield identical bytes.
+		intent.batchEncoding, err = a.repairEncoding(id)
 	}
 	if err != nil {
 		if errors.Is(err, ErrPreparedInputReleased) || errors.Is(err, errUnusableArtifact) {
@@ -652,11 +652,7 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 	tx := a.db.NewBatch()
 	defer tx.Close()
 	if !previouslyFrozen {
-		mode := byte(codecNone)
-		if active.Compress {
-			mode = byte(codecZstd)
-		}
-		if err := tx.Put(objectKey('c', id), []byte{mode}); err != nil {
+		if err := tx.Put(objectKey('c', id), intent.encodingBytes()); err != nil {
 			return Prepared{}, err
 		}
 	}
@@ -695,19 +691,19 @@ func (a *Archive) freeze(ctx context.Context, active collection, finalizing time
 
 // Verify what actually survived the sync. The live writer already authenticated
 // the packed bytes. After restart only the Manifest's ordered KZG hashes remain.
-func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob, compress bool) error {
+func (a *Archive) checkStoredFreeze(p Prepared, original []kzg4844.Blob, encoding batchEncoding) error {
 	if err := p.checkCarrier(); err != nil {
 		return err
 	}
 	if _, err := a.readOpening(p); err != nil {
 		return err
 	}
-	stored, err := a.repairCompression(p.ID)
+	stored, err := a.repairEncoding(p.ID)
 	if err != nil {
-		return fmt.Errorf("prepared compression preference: %w", err)
+		return fmt.Errorf("prepared encoding settings: %w", err)
 	}
-	if stored != compress {
-		return fmt.Errorf("%w: changed compression preference", errUnusableArtifact)
+	if stored != encoding {
+		return fmt.Errorf("%w: changed encoding settings", errUnusableArtifact)
 	}
 	for i, expected := range p.BlobVersionedHashes {
 		blob, err := a.readBlob(p.ID, uint32(i))
@@ -732,7 +728,7 @@ func (a *Archive) publishPrepared(intent pendingFreeze, original []kzg4844.Blob)
 	// a writable reopen may let another collection consume its prefix.
 	defer func() { a.handoffErr = err }()
 	p := intent.Prepared
-	if err := a.checkStoredFreeze(p, original, intent.Compress); err != nil {
+	if err := a.checkStoredFreeze(p, original, intent.batchEncoding); err != nil {
 		return Prepared{}, err
 	}
 	key := objectKey('m', p.ID)
@@ -1009,18 +1005,41 @@ func (a *Archive) checkPinnedInputs(p Prepared, records []protocol.ReplayRecord)
 	return nil
 }
 
-func (a *Archive) repairCompression(id common.Hash) (bool, error) {
+// An explicit target adds BE16(Blobs) and BE32(MinLastBlobBytes) to the
+// compression byte. The byte alone selects the original Builder defaults.
+func (e batchEncoding) encodingBytes() []byte {
+	mode := byte(codecNone)
+	if e.Compress {
+		mode = codecZstd
+	}
+	b := []byte{mode}
+	if e.BatchTarget != (BatchTarget{}) {
+		b = binary.BigEndian.AppendUint16(b, uint16(e.BatchTarget.Blobs))            // #nosec G115 -- bounded by MaxBatchBlobs.
+		b = binary.BigEndian.AppendUint32(b, uint32(e.BatchTarget.MinLastBlobBytes)) // #nosec G115 -- bounded by BlobCapacity.
+	}
+	return b
+}
+
+func (a *Archive) repairEncoding(id common.Hash) (batchEncoding, error) {
 	if err := a.checkWitnessOpen(id); err != nil {
-		return false, err
+		return batchEncoding{}, err
 	}
-	mode, err := a.readInputKey(objectKey('c', id))
+	b, err := a.readInputKey(objectKey('c', id))
 	if err != nil && !errors.Is(err, ErrPreparedInputNotFound) {
-		return false, err
+		return batchEncoding{}, err
 	}
-	if len(mode) != 1 || mode[0] > byte(codecZstd) {
-		return false, errUnusableArtifact
+	const withTarget = 1 + 2 + 4
+	if (len(b) != 1 && len(b) != withTarget) || b[0] > codecZstd {
+		return batchEncoding{}, errUnusableArtifact
 	}
-	return mode[0] == byte(codecZstd), nil
+	e := batchEncoding{Compress: b[0] == codecZstd}
+	if len(b) == withTarget {
+		e.BatchTarget = BatchTarget{int(binary.BigEndian.Uint16(b[1:3])), int(binary.BigEndian.Uint32(b[3:]))}
+		if e.BatchTarget == (BatchTarget{}) || !e.BatchTarget.valid() {
+			return batchEncoding{}, errUnusableArtifact
+		}
+	}
+	return e, nil
 }
 
 func (a *Archive) repairOpening(ctx context.Context, p Prepared, policy CollectionPolicy) (genesis.PublishedOpening, error) {
@@ -1047,10 +1066,10 @@ func (p CollectionPolicy) repairAnchor(ctx context.Context, h uint64, plan commo
 	return raw, err
 }
 
-// Repair in isolation: a different collection deadline, compression preference
+// Repair in isolation: a different collection deadline, encoding preference
 // or target must never change a frozen task or displace a durable collection.
 func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
-	compress, err := a.repairCompression(p.ID)
+	encoding, err := a.repairEncoding(p.ID)
 	if err != nil {
 		return err
 	}
@@ -1061,7 +1080,7 @@ func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Sche
 		o, err = a.repairOpening(ctx, p, policy)
 		return o.ParentPublishedAnchorRoot, err
 	}
-	batch := batchStream{previous: replayLink{parent: p.Parent}}
+	batch := batchStream{previous: replayLink{parent: p.Parent}, target: encoding.BatchTarget}
 	for h := p.Manifest.StartHeight; ; h++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1080,7 +1099,7 @@ func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Sche
 		if in == nil {
 			return errUnusableArtifact
 		}
-		if _, err = batch.commit(in, compress); err != nil {
+		if _, err = batch.commit(in, encoding.Compress); err != nil {
 			return err
 		}
 		if err = a.stageProverInputs(tx, p.ID, h, wire, true); err != nil {
@@ -1116,7 +1135,7 @@ func (a *Archive) repair(ctx context.Context, p Prepared, schedule protocol.Sche
 		a.handoffErr = a.db.SyncKeyValue()
 	}
 	if a.handoffErr == nil {
-		a.handoffErr = a.checkStoredFreeze(p, blobs, compress)
+		a.handoffErr = a.checkStoredFreeze(p, blobs, encoding)
 	}
 	return a.handoffErr
 }

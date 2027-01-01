@@ -20,7 +20,7 @@ cleanup(){
 trap cleanup EXIT
 origin="http://127.0.0.1:$admin/node/$peer"
 until curl -fs "$origin/ready" >/dev/null; do kill -0 "$node_pid"; sleep 0.1; done
-"$METIS_DA_BIN" builder run --node "$origin" --route "$work/route.json" --network "$work/source" --archive "$run/tasks" --duration 1s --listen 127.0.0.1:0 > "$run/listen" &
+"$METIS_DA_BIN" builder run --node "$origin" --route "$work/route.json" --network "$work/source" --archive "$run/tasks" --max-collect-duration 1s --listen 127.0.0.1:0 > "$run/listen" &
 builder=$!
 until [[ -s "$run/listen" ]]; do kill -0 "$builder"; sleep 0.1; done
 api="http://$(cat "$run/listen")"
@@ -31,7 +31,7 @@ done
 curl -fs "$api/batches/$id" > "$run/online.json"
 jq -e --slurpfile head "$run/head" '.Manifest.startHeight==1 and .Manifest.endHeight==3 and .Manifest.lastBlockId==$head[0].BlockID' "$run/online.json" >/dev/null
 "$METIS_DA_BIN" builder build --archive "$run/offline" --datadir "$work/producer" --network "$work/source" \
-  --route "$work/route.json" --through 3 --duration 1s > "$run/offline.json"
+  --route "$work/route.json" --through 3 --max-collect-duration 1s > "$run/offline.json"
 jq -se --slurpfile online "$run/online.json" '
   length == 1 and (.[0] | {ID, Manifest, BlobVersionedHashes}) == ($online[0] | {ID, Manifest, BlobVersionedHashes})
 ' "$run/offline.json" >/dev/null

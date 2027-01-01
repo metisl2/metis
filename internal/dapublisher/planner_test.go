@@ -1265,6 +1265,9 @@ func TestPublisherRanges(t *testing.T) {
 			a.Indexed = true
 			f.check(a.manager.ConfigurePublication(true))
 			store := &batchStore{p: prepared, blobs: blobs[:]}
+			store.p.CollectionStartedAt = time.Unix(100, 0).UTC()
+			store.p.FinalizationStartedAt = time.Unix(110, 0).UTC()
+			store.p.PreparedAt = time.Unix(112, 0).UTC()
 			live := preparedapi.NewLive(store)
 			remote := onlineBuilder(t, live)
 			if transport == "http" {
@@ -1296,7 +1299,7 @@ func TestPublisherRanges(t *testing.T) {
 			sample(preparedapi.ErrNotAvailable)
 			extend()
 			sample(nil)
-			if !a.progress.Known || a.progress.Prepared != c.After {
+			if !a.progress.Known || a.progress.Prepared != c.After || a.progress.OldestPending != nil {
 				t.Fatal("empty chain")
 			}
 			c.Anchor.AcceptedID[0]++
@@ -1307,6 +1310,10 @@ func TestPublisherRanges(t *testing.T) {
 			sample(errPermission)
 			if !slices.Equal(a.progress.Missing, []uint32{0, 1}) {
 				t.Fatal(a.progress.Missing)
+			}
+			wantTimes := batchTimes{store.p.CollectionStartedAt, store.p.FinalizationStartedAt, store.p.PreparedAt}
+			if p := a.progress.OldestPending; a.progress.Batch != ref.ID || p == nil || *p != wantTimes {
+				t.Fatal("missing timing for the first publication gap", p)
 			}
 			f.permit.Indexed = true
 			*f.permit.FirstGroup = 1
@@ -1638,7 +1645,7 @@ func TestPublisherRanges(t *testing.T) {
 					t.Fatal("accepted stale cursor", e)
 				}
 				f.check(round())
-				if a.progress.Published != ref.End || b.broadcasts != 1 {
+				if a.progress.Published != ref.End || a.progress.OldestPending != nil || b.broadcasts != 1 {
 					t.Fatal("duplicated covered group")
 				}
 				f.check(a.manager.Close())

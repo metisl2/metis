@@ -10,6 +10,7 @@ Run from the repository root with `curl` and `jq`. The Builder follows a running
 | --- | --- |
 | `SOURCE` | The [approved Genesis directory](genesis-and-l1.md#build-fresh-genesis-offline) used by the source node. |
 | `NODE_ADMIN` | The [node's loopback URL](full-and-archive.md#check-the-running-node), including `/node/<PeerID>`. |
+| `MAX_COLLECT_DURATION` | Required for online collection. Choose a positive duration with units from the [settlement and withdrawal budgets](#start-the-builder). |
 | `ROUTE` | The approved settlement route JSON file. Check all bindings against the [settlement export](l1-deployment.md#check-the-settlement-export). Use the corresponding `execution` and `beacon` endpoints. Local scenarios produce `route.json`. |
 | `ARCHIVE_CONFIG` | Path to the [S3 configuration](#replay-from-the-s3-archive). Keep the S3 target configuration separate from the deployment route. The Publisher needs read and conditional write access to the bucket. |
 | `publisher.json` | [Working account configuration](working-accounts.md#provisioning) for a dedicated, funded sender. Set `Network`, `Route` and `ArchiveConfig` to the paths in `SOURCE`, `ROUTE` and `ARCHIVE_CONFIG`. |
@@ -23,21 +24,24 @@ In the permission’s `Target`, supply `ChainID` as a decimal string, `GenesisHa
 
 Build with `make contracts-build` and `go build -o build/metis-da ./cmd/metis-da`. Set `"Indexed": true` in both the account JSON and its separate publication permission. Review the historical backlog and spending limits before supplying permission. Existing selected Batches after canonical Accepted are immediately eligible, even on the first start.
 
-Create `da.json` with paths relative to the working directory. Substitute the actual node admin URL.
+For a new deployment, set `NODE_ADMIN` and `MAX_COLLECT_DURATION` in the shell. Create `da.json` with paths relative to the working directory. The service reads the resulting file.
 
-```json
-{
-  "Node": "http://127.0.0.1:8546/node/REPLACE_WITH_PEER_ID",
+```sh
+jq -n --arg node "${NODE_ADMIN:?set the node admin URL}" \
+  --arg wait "${MAX_COLLECT_DURATION:?set a positive collection limit}" '{
+  "Node": $node,
   "Archive": "build/prepared",
   "Listen": "127.0.0.1:8080",
-  "Duration": "1m",
+  "MaxCollectDuration": $wait,
+  "TargetBatchBlobs": 6,
+  "MinLastBlobFillPercent": 87.5,
   "MinFreeBytes": 1073741824,
   "MaxPendingBatches": 8,
   "Publisher": {
     "Config": "publisher.json",
     "Permission": "publication-permit.json"
   }
-}
+}' > da.json
 ```
 
 ```sh
@@ -47,6 +51,8 @@ build/metis-da run --config da.json
 curl -fsS http://127.0.0.1:8080/builder/status
 jq '{lastError,canSend,nextNonce,oldest,pendingNonces,task}' "$(jq -r .StatusFile publisher.json)"
 ```
+
+When updating an existing configuration, replace `Duration` with `MaxCollectDuration` and review the limit. The old field is rejected. Both [size settings](#start-the-builder) are optional.
 
 Specify `StatusFile` in the account for the last command. Set optional `ProverTokenFile` in da.json to enable the protected private input API. The combined process reads Prepared data locally even if the account specifies a remote URL. It shares the signing account trust boundary with the API and Builder. Keep credentials out of da.json. Only the Publisher writes the Journal and the S3 archive.
 
@@ -74,24 +80,48 @@ Development Codec 1 carries [compact records](../design/da-settlement/publicatio
 
 1. Stop submission and publication. Keep the old binaries, deployment, data directories, signed tasks, pending transactions and archives together and isolated. Check the [shared fixtures](../development.md#da-packing-and-settlement-fixtures) with the new tools.
 2. Start the matching Builder, Publisher, proof exporters, Rust consumers and recovery nodes with a fresh deployment, route, empty storage and separate object namespace. Build from the approved signed source. Confirm the first frozen Manifest, BatchID, Blob order and recovery before proceeding. Never open the old Prepared directory with the new Builder.
-3. On failure save the height, Segment and record index, BatchID, Blob position, error and smallest failing input. Resume an active collection from its durable prefix and original deadline. If the parent changes, expect the Builder to seal the old prefix locally before reading the new history. After a freeze or repair readback error, preserve the archive, restore any damaged originals including the compression setting, and restart the writable Builder. Check the Prepared index and BatchID before resuming publication. Retry frozen tasks with the original bytes. Repair requires the original inputs and exact pinned identities, including the original signature if its object is lost. Missing inputs block repair. Replanning creates separate work and preserves existing obligations. Failed verification must leave the installed head unchanged.
+3. On failure save the height, Segment and record index, BatchID, Blob position, error and smallest failing input. Resume an active collection from its durable prefix and original deadline. If the parent changes, expect the Builder to seal the old prefix locally before reading the new history. After a freeze or repair readback error, preserve the archive, restore any damaged originals including the compression and packing settings, and restart the writable Builder. Check the Prepared index and BatchID before resuming publication. Retry frozen tasks with the original bytes. Repair requires the original inputs and exact pinned identities, including the original signature if its object is lost. Missing inputs block repair. Replanning creates separate work and preserves existing obligations. Failed verification must leave the installed head unchanged.
 4. To roll back, stop all new workers and restore the matching old binaries, isolated storage and old deployment together. Preserve all public commitments. Never point an old reader at a new publication or re-encode an accepted history in place.
 
 Check the approved program identity, verifying key, `ProofConfigHash` and verifier authorization before publishing. After the first acceptance, compare the receipt's AcceptedID and height with the recovery report's `TargetAcceptedID` and `VerifiedThrough`. Require an empty `Gap` and a `CommonHead` matching the signed history.
 
 Each Batch can carry up to 256 Blobs of 130,048 payload bytes each. The encoded stream (L), decompressed compact records (Q) and reconstructed canonical records (R) must each fit in 31.75 MiB (33,292,288 bytes), including the outer extent and complete dictionary. Both expanded Segment sizes are limited to 16 MiB. The 12 MiB native Record limit still applies. A full 64-Batch range can contain 2 GiB of raw Blobs. Size storage and measure peak memory for the actual processing path.
 
-Both `builder run` and `builder build` target six Blobs per Batch. Once the sealed stream occupies six or more Blobs, the Builder can finish when the last Blob is at least 87.5% full. The first qualifying interval is 764,032 through 780,288 encoded bytes. A large Record can cross into another Blob, which the Builder continues filling. The Publisher may split one Batch across several transactions.
+Set the following fields in `da.json` for `metis-da run`, or pass the matching flags to `builder run` and `builder build`. Replace the old `--duration` flag with `--max-collect-duration`.
 
-Use `--duration` to bound collection from the first accepted Record (default `1m`). A timeout, a version boundary, a hard size limit or the offline `--through` height can produce a smaller Batch. Inspect `Manifest.encodedLength` and the length of `BlobVersionedHashes` in the Prepared output to see the actual size.
+| Combined service field | Builder flag | Default | Allowed values |
+| --- | --- | --- | --- |
+| `MaxCollectDuration` | `--max-collect-duration` | None. Required online | Positive duration with units (`s`, `m`, `h`), optional for offline builds |
+| `TargetBatchBlobs` | `--target-batch-blobs` | `6` | Integer from 1 to 256 |
+| `MinLastBlobFillPercent` | `--min-last-blob-fill-percent` | `87.5` | Percentage from 0 to 100, including fractions |
+
+Normally the Builder seals a Batch when the encoded data occupies at least the target number of Blobs and the last Blob reaches the configured fill. With the defaults the first qualifying interval is 764,032 through 780,288 encoded bytes. At 780,289 bytes the Builder continues filling Blob seven. A setting of `0` accepts any occupied tail and `100` requires a full last Blob. Only the final group of each Batch may contain fewer than six Blobs per L1 transaction.
+
+**Choose the wait limit.** Start with the maximum delay you can tolerate for settlement and for withdrawals. From each budget subtract the corresponding allowance for source lag and backpressure, preparation, the Publisher queue, archiving, L1 submission, retries and inclusion, proof generation, acceptance and any further finality or relay steps. Set `MAX_COLLECT_DURATION` within the smaller remaining budget. If no time remains, resolve the bottleneck before deployment. Neither online command supplies a default or accepts zero.
+
+Estimate how long filling takes by dividing the target encoded bytes by measured encoded bytes per second. Measure `Manifest.encodedLength` over representative intervals, including quiet periods. If the wait limit usually arrives first, consider a smaller Blob target. Restart to change settings. A new Batch uses the new settings. A pending Batch keeps the original deadline and packing preferences.
+
+**Check the oldest data.** The first local admission starts the wait. The Builder keeps both size thresholds unchanged until it stops admitting Records. At the limit it seals the complete prefix even if reads are stalled. A hard limit or version change can end collection earlier. An idle Builder has no timer and emits no empty Batch.
+
+- Read `GET /builder/status` for `Collection.StartHeight`, `EndHeight`, `CollectionStartedAt` and `Deadline`. The object disappears at Prepared handoff. An overdue deadline with a persistent prefix calls for checking preparation, storage and worker errors.
+- For `task.Progress.Known=true`, compare the current time with `task.Progress.OldestPending.CollectionStartedAt` for the first selected Batch missing verified publication coverage. The `FinalizationStartedAt` and `PreparedAt` timestamps separate collection from preparation and subsequent publication delay. Check `task.Progress.Batch` and `Missing` before correlating the sender's `task.FirstBroadcastAttempt`, `FirstBroadcastObserved` and `Included` by Batch and group. A sender can still be handling a different nonce.
+- Track source lag before admission and settlement after inclusion independently. The wait limit covers only collection.
 
 ```sh
 make contracts-build
 go build -o build/metis-da ./cmd/metis-da
-build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOURCE" --archive build/prepared
+build/metis-da builder run --node "$NODE_ADMIN" --route "$ROUTE" --network "$SOURCE" \
+  --archive build/prepared --max-collect-duration "${MAX_COLLECT_DURATION:?set a positive collection limit}"
 ```
 
-Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For offline builds, use `metis-da builder build --datadir ... --through ...`, then expose reads through a separate `metis-da archive serve --archive ...` process.
+Leave this process running. It prints its listener address. The default is `127.0.0.1:8080`. For an offline build from a closed node, run the following with an installed end height. Stop the online writer before sharing its archive.
+
+```sh
+build/metis-da builder build --network "$SOURCE" --route "$ROUTE" --datadir "$DATADIR" \
+  --archive build/prepared --through "$HEIGHT"
+```
+
+By default an offline build collects by capacity and stops at `--through` or an earlier mandatory boundary. It never waits for a future Record. To impose a wait limit, supply `--max-collect-duration`. If an untimed build is interrupted, resume the closed range offline or start the online Builder to seal the saved prefix before any upstream checks. Serve the closed archive separately with `metis-da archive serve --archive build/prepared`.
 
 Add `--next` to return only the first Batch after Accepted. The frozen Batch must fit within `--through`. If Accepted already covers the requested end, both offline modes reconcile any displaced prefix locally and print nothing.
 
@@ -108,7 +138,7 @@ For an UPDATE error at H use the reported Plan with `GET /committed/{H}?form=anc
 Check the logged height, BatchID and range against the settlement target, authenticated Accepted anchor and jointly installed history. Keep the archive and its custody records intact.
 
 - For a signer mismatch, correct the committed source and restart. The refused record never advances the durable prefix. A previously accepted prefix keeps its deadline. If an earlier binary already persisted an invalid witness and writable reopen fails, preserve the store and restore a known-good archive with the same obligations before retrying.
-- For a failed readback, stop the writer. Check storage and restore damaged originals before writable reopen. A repair requires the exact pinned inputs, including the original signatures and compression setting. Confirm the same BatchID and preparation time after repair.
+- For a failed readback, stop the writer. Check storage and restore damaged originals before writable reopen. A repair requires the exact pinned inputs, including the original signatures, and the archived compression and packing settings. Confirm the same BatchID and preparation time after repair.
 - For a retired **selected** Batch, verify the route and Accepted anchor first. A finalized task may already be covered. Stop if the route still requires that exact retired witness. Its release is permanent in this archive.
 - For `collection reproduced batch` on a **new target**, the Builder has dropped only the duplicate collection. A size or version boundary can reproduce the ID on every restart, even with more committed heights. Plan a distinct Batch from the same signed history.
 
@@ -228,7 +258,7 @@ On restart, `builder run` checks the configured Metis network against the archiv
 
 ## Run DA in Docker
 
-Set `METIS_IMAGE_TAG` to the published tag, and set `SOURCE` and `ROUTE` to the absolute paths of the approved network directory and Settlement route file. To follow a [node container](full-and-archive.md#run-a-node-in-docker), share its network namespace so the Builder can reach the loopback admin API. Set `NODE_ADMIN` to the node's loopback admin URL as seen inside that namespace.
+Choose [the online wait limit](#start-the-builder) and set `MAX_COLLECT_DURATION`. Set `METIS_IMAGE_TAG` to the published tag, and set `SOURCE` and `ROUTE` to the absolute paths of the approved network directory and Settlement route file. To follow a [node container](full-and-archive.md#run-a-node-in-docker), share its network namespace so the Builder can reach the loopback admin API. Set `NODE_ADMIN` to the node's loopback admin URL as seen inside that namespace.
 
 ```sh
 image="ghcr.io/metisl2/metis/metis-da:$METIS_IMAGE_TAG"
@@ -238,7 +268,8 @@ docker run -d --name metis-da --network container:metis-node --stop-timeout 20 \
   --mount type=volume,src=metis-da-data,dst=/data \
   --mount "type=bind,src=$SOURCE,dst=/network,readonly" \
   --mount "type=bind,src=$ROUTE,dst=/route.json,readonly" "$image" \
-  builder run --node "$NODE_ADMIN" --route /route.json --network /network --archive /data/prepared
+  builder run --node "$NODE_ADMIN" --route /route.json --network /network --archive /data/prepared \
+  --max-collect-duration "${MAX_COLLECT_DURATION:?set a positive collection limit}"
 ```
 
 The Builder and Publisher read settlement at the canonical execution hash selected by the configured Ethereum CL/EL pair.

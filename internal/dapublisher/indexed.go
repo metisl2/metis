@@ -23,8 +23,17 @@ type progress struct {
 	Published, Prepared prepared.Boundary
 	Batch               common.Hash
 	Missing             []uint32
+	OldestPending       *batchTimes `json:",omitempty"`
 	cursor              prepared.Cursor
 	evidence            *types.Header
+}
+
+// Times belong to the first gap in the selected chain. The sender's
+// outstanding nonce may belong to a different Batch or an older branch.
+type batchTimes struct {
+	CollectionStartedAt   time.Time
+	FinalizationStartedAt time.Time
+	PreparedAt            time.Time
 }
 
 type selectionPlan struct {
@@ -111,6 +120,9 @@ func (a *publicationRound) inspectBatch(ctx context.Context, ref prepared.Ref) (
 	if e = a.confirmBatch(ctx, o, mask); e != nil {
 		return nil, e
 	}
+	if len(a.result.MissingGroups) > 0 {
+		a.progress.OldestPending = &batchTimes{p.CollectionStartedAt, p.FinalizationStartedAt, p.PreparedAt}
+	}
 	return mask, nil
 }
 
@@ -135,6 +147,7 @@ func (a *publicationRound) confirmBatch(ctx context.Context, o *publicationObser
 func (a *publicationRound) discover(ctx context.Context, occupied bool) (task *Task, err error) {
 	start := prepared.Start(a.view.Network, a.view.SettlementTarget, a.view.Anchor)
 	p := &a.progress
+	p.OldestPending = nil
 	defer func() {
 		if err != nil && !errors.Is(err, errPermission) && !errors.Is(err, errOutsidePermission) {
 			p.Known = false
