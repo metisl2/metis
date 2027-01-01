@@ -318,7 +318,23 @@ func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retain
 	var f *finalizedRangeEvidence
 	var j protocol.SignaturePublicValues
 	var err error
-	if finalized {
+	switch {
+	case !finalized:
+		j, err = n.proofJournal(id)
+	case n.history != nil && n.history.authentication != nil && n.history.coordinator.VerifyFinality == nil:
+		// The endpoint cache and the range cache have distinct identities.
+		// Match local history before the fold. verifiedRange rechecks
+		// current approval after the complete fold, including on hits.
+		f, err = n.history.nativeCertificate(n.ctx, id)
+		if err != nil {
+			return r, err
+		}
+		if err = n.history.matchOpening(protocol.StateAnchor{BlockAnchor: f.Record.Head, Outbox: *f.Record.Outbox}); err != nil {
+			return r, errors.Join(err, errors.New("retained finalized endpoint differs from installed history"))
+		}
+		r.certificate = f
+		j, err = f.journal(n.image.Schedule)
+	default:
 		cert, errRead := readFinalizedCertificate(n.cl, n.image.NetworkInstanceID(), id)
 		if errRead != nil {
 			return r, errRead
@@ -337,8 +353,6 @@ func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retain
 			r.certificate.Opening = &publication.NativeOpening{Route: f.Opening.Route}
 		}
 		j, err = f.journal(n.image.Schedule)
-	} else {
-		j, err = n.proofJournal(id)
 	}
 	if err != nil {
 		return r, err

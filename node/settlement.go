@@ -633,6 +633,15 @@ func (n *History) endpointID(key []byte) (common.Hash, error) {
 // Reopen a certificate to establish the deployment or resolve a dispute.
 // Authenticating the L1 record does not require unsigned replay approval.
 func (n *History) certificateIdentity(instance common.Hash, h uint64, id common.Hash) (*endpointIdentity, error) {
+	if n.authentication != nil && n.coordinator.VerifyFinality == nil {
+		cert, err := n.nativeCertificate(n.context(), id)
+		if err != nil || cert.Route != instance || cert.Record.Head.H != h {
+			return nil, errors.Join(err, errors.New("invalid finalized endpoint locator"))
+		}
+		record := cert.Record
+		record.Outbox = new(*record.Outbox)
+		return &endpointIdentity{ID: id, Source: "installed-finality", Record: &record}, nil
+	}
 	f, err := readFinalizedCertificate(n.cl, n.image.NetworkInstanceID(), id)
 	if err != nil || f.Route != instance || f.Record.Head.H != h {
 		return nil, errors.Join(err, errors.New("invalid finalized endpoint locator"))

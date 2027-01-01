@@ -7,6 +7,8 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/lru"
+
+	"github.com/metisl2/metis/internal/publication"
 )
 
 type evidenceKind uint8
@@ -15,6 +17,7 @@ const (
 	signatureEvidence evidenceKind = iota
 	certificateEvidence
 	publicationEvidence
+	endpointEvidence
 
 	// Bound both retained metadata and concurrent full-range disk readers.
 	cachedIntervals = 64
@@ -26,16 +29,20 @@ type evidenceKey struct {
 	id   common.Hash
 }
 
-// A generation owns its own cache. A successful entry certifies the range
-// commitments only. Row bindings and permissions are checked on each use.
+// A generation owns its own cache. Entries certify either an L1
+// endpoint or a complete interval. Neither grants replay permission.
 type historyCache struct {
-	mu     sync.Mutex
-	ready  *lru.Cache[evidenceKey, retainedRange]
-	runs   map[evidenceKey]*verification
-	slots  chan struct{}
-	epoch  uint64
-	writes func() uint64
-	last   uint64
+	mu    sync.Mutex
+	ready *lru.Cache[evidenceKey, retainedRange]
+	runs  map[evidenceKey]*verification
+	slots chan struct{}
+	// A range reader can wait for a certificate. Its verifier must not
+	// queue behind readers waiting for this same endpoint.
+	endpointSlots chan struct{}
+	registrations publication.RegistrationCache
+	epoch         uint64
+	writes        func() uint64
+	last          uint64
 }
 
 type verification struct {
@@ -45,7 +52,13 @@ type verification struct {
 }
 
 func newHistoryCache(writes func() uint64) *historyCache {
-	c := &historyCache{ready: lru.NewCache[evidenceKey, retainedRange](cachedIntervals), runs: make(map[evidenceKey]*verification), slots: make(chan struct{}, rangeReaders), writes: writes}
+	c := &historyCache{
+		ready:         lru.NewCache[evidenceKey, retainedRange](cachedIntervals),
+		runs:          make(map[evidenceKey]*verification),
+		slots:         make(chan struct{}, rangeReaders),
+		endpointSlots: make(chan struct{}, rangeReaders),
+		writes:        writes,
+	}
 	c.last = writes()
 	return c
 }
@@ -136,12 +149,16 @@ func (c *historyCache) verify(ctx context.Context, key evidenceKey, open func() 
 }
 
 func (c *historyCache) run(ctx context.Context, key evidenceKey, epoch uint64, job *verification, open func() (retainedRange, error)) (retainedRange, error) {
+	slots := c.slots
+	if key.kind == endpointEvidence {
+		slots = c.endpointSlots
+	}
 	select {
-	case c.slots <- struct{}{}:
+	case slots <- struct{}{}:
 		if job.err = ctx.Err(); job.err == nil {
 			job.result, job.err = open()
 		}
-		<-c.slots
+		<-slots
 	case <-ctx.Done():
 		job.err = ctx.Err()
 	}
@@ -168,4 +185,23 @@ func (n *History) authenticateRecovery(ctx context.Context, r recoveryRange) err
 		return retainedRange{start: r.start, end: r.end, id: r.id}, n.checkRecoveryRange(ctx, r)
 	})
 	return err
+}
+
+// nativeCertificate establishes only the immutable L1 fact. Neither a
+// local endpoint match nor replay permission is implied. Keep the ordered
+// manifests for a later range check but discard the proof material.
+func (v *History) nativeCertificate(ctx context.Context, id common.Hash) (*finalizedRangeEvidence, error) {
+	cache := v.authentication
+	r, err := cache.verify(ctx, evidenceKey{endpointEvidence, id}, func() (retainedRange, error) {
+		f, err := readFinalizedCertificate(v.cl, v.image.NetworkInstanceID(), id)
+		if err != nil {
+			return retainedRange{}, err
+		}
+		if _, err := cache.registrations.CheckRecord(ctx, f.Opening, v.image, f.Route, f.Record); err != nil {
+			return retainedRange{}, err
+		}
+		f.Opening = &publication.NativeOpening{Route: f.Opening.Route}
+		return retainedRange{id: id, certificate: &f}, nil
+	})
+	return r.certificate, err
 }

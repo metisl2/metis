@@ -154,3 +154,38 @@ func TestHistoryCacheScope(t *testing.T) {
 	check(c, certificateEvidence, 1, 4)
 	check(newHistoryCache(used), certificateEvidence, 1, 5)
 }
+
+// All range workers may need independent Accepted openings at once. No
+// opening can be forced to acquire a slot held by its own caller.
+func TestHistoryEndpointDependencies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newHistoryCache(func() uint64 { return 0 })
+		start := make(chan struct{})
+		var busy, endpoints atomic.Int32
+		for i := range rangeReaders {
+			go func() {
+				id := common.Hash{byte(i + 1)}
+				_, err := c.verify(t.Context(), evidenceKey{certificateEvidence, id}, func() (retainedRange, error) {
+					busy.Add(1)
+					<-start
+					return c.verify(t.Context(), evidenceKey{endpointEvidence, id}, func() (retainedRange, error) {
+						endpoints.Add(1)
+						return retainedRange{id: id}, nil
+					})
+				})
+				if err != nil {
+					t.Error(err)
+				}
+			}()
+		}
+		synctest.Wait()
+		if busy.Load() != rangeReaders {
+			t.Fatal("failed to occupy every range worker")
+		}
+		close(start)
+		synctest.Wait()
+		if endpoints.Load() != rangeReaders {
+			t.Fatal("range readers blocked their own endpoint checks")
+		}
+	})
+}

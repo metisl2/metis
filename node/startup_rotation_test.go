@@ -41,7 +41,7 @@ func TestRotatedHistoryDependencies(t *testing.T) {
 	must(t, err)
 	proof, err := publication.Prefix(img, pubs)
 	must(t, err)
-	for _, tc := range []string{"unrelated", "sidecar iterator", "crossing proof", "anchor", "suffix", "successive"} {
+	for _, tc := range []string{"unrelated", "sidecar iterator", "crossing proof", "anchor", "suffix", "successive", "native endpoint"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()
@@ -55,13 +55,17 @@ func TestRotatedHistoryDependencies(t *testing.T) {
 				must(t, src.Close())
 			} else {
 				must(t, n.ReplayDirectory(ctx, history, 5, nil))
-				if tc == "unrelated" {
+				if tc == "unrelated" || tc == "native endpoint" {
 					release = 1
 				}
 			}
 			head := n.Head()
-			rotateStartupFixture(t, n, root, proof, pubs[0], release)
-			anchor := uint64(2)
+			checkpoint := pubs[0]
+			if tc == "native endpoint" {
+				checkpoint = pubs[1]
+			}
+			rotateStartupFixture(t, n, root, proof, checkpoint, release)
+			anchor := checkpoint.Accepted.H
 			if tc == "successive" {
 				prior := n.History()
 				_, err := prior.Records().InstalledReplay(1)
@@ -80,6 +84,8 @@ func TestRotatedHistoryDependencies(t *testing.T) {
 			row, err := n.cl.Get(key)
 			must(t, err)
 			switch tc {
+			case "native endpoint":
+				// Reopen without the in-memory settlement observation.
 			case "successive":
 				must(t, n.cl.Delete(storage.SignatureSidecarKey(3)))
 			case "anchor":
@@ -114,6 +120,10 @@ func TestRotatedHistoryDependencies(t *testing.T) {
 			defer func() { must(t, n.Close()) }()
 			if n.Head() != head || n.Halted() || n.StateAnchor().H != anchor || n.Records().FirstRecord() != 1 {
 				t.Fatal("incorrect head after rotation")
+			}
+			if tc == "native endpoint" {
+				checkNativeEndpoint(t, n, pubs[0])
+				return
 			}
 			if tc == "successive" {
 				if _, err := n.Records().InstalledReplay(3); err == nil || n.Halted() {
@@ -186,4 +196,70 @@ func (db failingHistoryRead) Get(key []byte) ([]byte, error) {
 		return nil, &os.PathError{Op: "read", Path: "history", Err: syscall.EIO}
 	}
 	return db.SourceReader.Get(key)
+}
+
+func checkNativeEndpoint(t *testing.T, n *Node, first publication.Settlement) {
+	t.Helper()
+	id := first.AcceptedID
+	view := n.History()
+	instance := view.base.Trust.Route.Instance
+	checkEndpoint := func() {
+		t.Helper()
+		ep, err := view.certificateIdentity(instance, 2, id)
+		if err != nil || ep.ID != id || ep.Record.Head != first.Accepted.BlockAnchor || *ep.Record.Outbox != first.Accepted.Outbox {
+			t.Fatal("lost H2 identity", err)
+		}
+		// An endpoint result must not give its caller a writable cache entry.
+		ep.Record.Outbox.Count++
+	}
+	checkEndpoint()
+	if _, err := view.certificateIdentity(common.Hash{123}, 2, id); err == nil {
+		t.Fatal("changed deployment accepted")
+	}
+	if _, err := view.certificateIdentity(instance, 3, id); err == nil {
+		t.Fatal("wrong height accepted")
+	}
+	if _, err := view.Records().InstalledReplay(1); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("withdrawal", func(t *testing.T) {
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		checkEndpoint()
+		if _, err := view.Records().InstalledReplay(1); !errors.Is(err, publication.ErrSignatureAuthPending) {
+			t.Fatal("endpoint granted replay", err)
+		}
+	})
+	if _, err := view.Records().InstalledReplay(2); err != nil {
+		t.Fatal(err)
+	}
+	key := finalityEvidenceKey(id)
+	raw, err := n.cl.Get(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changed finalizedRangeEvidence
+	if err = json.Unmarshal(raw, &changed); err != nil {
+		t.Fatal(err)
+	}
+	changed.Record.Outbox.Count++
+	bad, err := json.Marshal(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.cl.Put(key, bad); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = view.certificateIdentity(instance, 2, id); err == nil {
+		t.Fatal("stale Accepted opening hid changed Outbox")
+	}
+	if _, err = view.Records().InstalledReplay(1); err == nil || n.Halted() {
+		t.Fatal("range reuse hid changed certificate or caused a halt", err)
+	}
+	if err = n.cl.Put(key, raw); err != nil {
+		t.Fatal(err)
+	}
+	checkEndpoint()
+	if _, err = view.Records().InstalledReplay(1); err != nil {
+		t.Fatal(err)
+	}
 }
