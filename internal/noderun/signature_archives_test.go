@@ -660,7 +660,13 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
 		}
+		// Warm the exact H5 journal fence, then change only local approval.
+		// The original signer and its CL store stay open throughout.
+		checkArchiveError(t, s.node.CheckSigningHistory(s.signer))
 		t.Setenv("METIS_RECOVERY_APPROVAL", path)
+		if err := s.node.CheckSigningHistory(s.signer); err == nil || s.node.Halted() || s.signer.RetiredThrough() != p.Through {
+			t.Fatal("cached retirement retained signer authorization", err)
+		}
 		n := reopen()
 		if err := n.CheckSigningHistory(journal); err == nil || n.Halted() || !strings.Contains(err.Error(), "signer approval") {
 			t.Fatal("observer resumed signing", err)
@@ -669,6 +675,7 @@ func TestFinalizedArchiveMaintenance(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv("METIS_RECOVERY_APPROVAL", pin)
+		checkArchiveError(t, s.node.CheckSigningHistory(s.signer))
 		n = reopen()
 		t.Run("rotate across finalized suffix", func(t *testing.T) {
 			first := facts[0]

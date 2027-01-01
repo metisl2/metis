@@ -200,11 +200,30 @@ func (n *History) releaseCertificate(id common.Hash) (finalizedRangeEvidence, er
 	return f, nil
 }
 
-// PruneSignatureBatch is called under the coordinator after independent full
-// recovery from both configured archives and reconciliation of local duties.
-// It releases the heights of one settlement together: the watermark never
-// rests between two Batches that one Accepted record covers.
-func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCoverage, window uint64) error {
+// PrepareSignaturePrune authenticates the complete interval outside the
+// installation and transport locks. The commit retains the identity of
+// that verification across cache eviction, never its release permission.
+func (n *Node) PrepareSignaturePrune(ctx context.Context, coverage da.RecoveryCoverage) (func(uint64) error, error) {
+	v := n.History().WithContext(ctx)
+	s, id, _ := coverage.Settlement()
+	if v.halted || s.Check() != nil {
+		return nil, errors.New("ineligible signature pruning range")
+	}
+	generation := v.authentication.generation()
+	if _, err := v.releaseRange(s.Last().EndHeight, id); err != nil {
+		return nil, err
+	}
+	return func(window uint64) error {
+		if n.installedBackend != v.installedBackend || generation != n.authentication.generation() {
+			return errHistoryChanged
+		}
+		return n.commitSignaturePrune(ctx, coverage, window, generation)
+	}, nil
+}
+
+// Commit under the coordinator after reconciling current duties. Release
+// all Batches in the settlement with one atomic watermark update.
+func (n *Node) commitSignaturePrune(ctx context.Context, coverage da.RecoveryCoverage, window, generation uint64) error {
 	s, id, archives := coverage.Settlement()
 	p, err := n.SignatureProgress()
 	if err != nil {
@@ -226,8 +245,7 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	// Reopen the persisted certificate before replacing any native authentication.
-	cert, err := n.releaseCertificate(id)
+	cert, err := readFinalizedCertificate(n.cl, n.image.NetworkInstanceID(), id)
 	if err != nil {
 		return err
 	}
@@ -253,7 +271,7 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	if err != nil {
 		return err
 	}
-	receipt, err := json.Marshal(SignatureArchiveReceipt{BatchCommitment: commitment, AcceptedID: id, StartHeight: m.StartHeight, EndHeight: m.EndHeight, FailureDomains: archives})
+	receipt, err := json.Marshal(SignatureArchiveReceipt{BatchCommitment: commitment, AcceptedID: p.AcceptedID, StartHeight: m.StartHeight, EndHeight: m.EndHeight, FailureDomains: p.Archives})
 	if err != nil {
 		return err
 	}
@@ -266,10 +284,20 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	if n.afterSync != nil {
 		n.afterSync("signature-prune-staged")
 	}
+	if err := n.checkPruneEndpoint(&cert); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if n.halted || n.authentication.generation() != generation {
+		return errHistoryChanged
+	}
 	if err := rows.Write(); err != nil {
 		n.markHalted()
 		return err
 	}
+	n.authentication.invalidate()
 	if n.afterSync != nil {
 		n.afterSync("signature-prune-written")
 	}
@@ -283,12 +311,44 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 	return nil
 }
 
-func (n *Node) releaseHeight(rows ethdb.Batch, h uint64, id common.Hash, p *SignatureProgress) error {
-	encoded, err := n.cl.Get(storage.ReplayKey(h))
+// Retain the Accepted identity across changes to its registration proof.
+func (n *Node) checkPruneEndpoint(cert *finalizedRangeEvidence) error {
+	facts := n.settlement.facts()
+	end, err := n.finalizedEndpoints(facts, cert.Manifests, cert.Record.BatchCommitment)
 	if err != nil {
 		return err
 	}
-	digest, err := protocol.ReplayRecordHash(h, encoded)
+	if facts.Instance != cert.Route || end.ID != cert.Record.ID || end.Head != cert.Record.Head || *end.Outbox != *cert.Record.Outbox || end.ProofConfigHash != cert.Record.ProofConfigHash {
+		return errors.New("finalized signature release endpoint changed")
+	}
+	if err := n.matchOpening(protocol.StateAnchor{BlockAnchor: end.Head, Outbox: *end.Outbox}); err != nil {
+		return err
+	}
+	// The proof and its ordered commitments were authenticated on this
+	// generation. Never reuse the signer's earlier approval.
+	var signing bool
+	if n.coordinator.VerifyFinality != nil {
+		signing, err = n.coordinator.verifyFinality(n.image, cert)
+	} else {
+		signing, err = cert.Opening.CheckReplayPolicy(n.image, cert.Record, cert.Manifests.First())
+	}
+	if err != nil || !signing {
+		return errors.Join(err, errors.New("checkpoint lacks historical signer approval"))
+	}
+	return nil
+}
+
+// PruneSignatureBatch performs both phases for an exclusive offline caller.
+func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCoverage, window uint64) error {
+	commit, err := n.PrepareSignaturePrune(ctx, coverage)
+	if err != nil {
+		return err
+	}
+	return commit(window)
+}
+
+func (n *Node) releaseHeight(rows ethdb.Batch, h uint64, id common.Hash, p *SignatureProgress) error {
+	encoded, digest, err := n.releaseReplay(h, id, false)
 	if err != nil {
 		return err
 	}
@@ -301,6 +361,11 @@ func (n *Node) releaseHeight(rows ethdb.Batch, h uint64, id common.Hash, p *Sign
 	key := storage.SignatureSidecarKey(h)
 	has, err := n.cl.Has(key)
 	if err != nil || !has {
+		return err
+	}
+	// Check the sidecar's binding, even when a certificate independently
+	// authenticates the replay that will survive its removal.
+	if _, err := storage.ReadSignedHeader(n.cl, h); err != nil {
 		return err
 	}
 	// A native row could carry proof coverage before it needed a replay
