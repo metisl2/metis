@@ -197,19 +197,24 @@ func acceptedBatches(event abi.Event, log types.Log) ([]common.Hash, error) {
 }
 
 func (index Index) VerifyTarget(auth l1source.Authority, r Route) (l1source.Anchor, checkpoint.VerifiedAccepted, error) {
-	final, err := l1source.Authenticate(auth, index.Finality)
-	if err != nil {
-		return final, checkpoint.VerifiedAccepted{}, err
-	}
-	if final.Number < r.FromBlock {
-		return final, checkpoint.VerifiedAccepted{}, errors.New("registration predates deployment")
-	}
-	anchor, err := r.VerifyRegistration(final.State, index.RegisteredID, index.Registry, index.Registration)
+	final, anchor, err := index.verifyRegistration(auth, r)
 	if err != nil {
 		return final, checkpoint.VerifiedAccepted{}, err
 	}
 	target, err := anchor.VerifyAccepted(r.AcceptedRoute, index.AcceptedID, index.Target)
 	return final, target, err
+}
+
+func (index Index) verifyRegistration(auth l1source.Authority, r Route) (l1source.Anchor, checkpoint.Anchor, error) {
+	final, err := l1source.Authenticate(auth, index.Finality)
+	if err != nil {
+		return final, checkpoint.Anchor{}, err
+	}
+	if final.Number < r.FromBlock {
+		return final, checkpoint.Anchor{}, errors.New("registration predates deployment")
+	}
+	anchor, err := r.VerifyRegistration(final.State, index.RegisteredID, index.Registry, index.Registration)
+	return final, anchor, err
 }
 
 func earlierLog(a, b types.Log) bool {

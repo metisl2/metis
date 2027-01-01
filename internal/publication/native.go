@@ -1,6 +1,7 @@
 package publication
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -51,6 +52,15 @@ type NativeOpening struct {
 // CheckRecord also applies when an observer has no approved proof program.
 // Authentication of L1 settlement facts is independent of replay permission.
 func (o *NativeOpening) CheckRecord(image *genesis.Image, instance common.Hash, f protocol.FinalizedRange) (Route, error) {
+	return (*RegistrationCache)(nil).CheckRecord(context.Background(), o, image, instance, f)
+}
+
+// CheckRecord shares authenticated registry openings between historical
+// records. Every Accepted opening and its full endpoint are checked anew.
+func (c *RegistrationCache) CheckRecord(ctx context.Context, o *NativeOpening, image *genesis.Image, instance common.Hash, f protocol.FinalizedRange) (Route, error) {
+	if err := ctx.Err(); err != nil {
+		return Route{}, err
+	}
 	if o == nil || o.Route.Instance != instance || o.Index.RegisteredID != f.RegisteredID || o.Index.AcceptedID != f.ID || o.Index.Registration.HistoryVersion != f.HistoryVersion {
 		return Route{}, errors.New("missing or mismatched finalized opening")
 	}
@@ -58,12 +68,19 @@ func (o *NativeOpening) CheckRecord(image *genesis.Image, instance common.Hash, 
 	if err != nil {
 		return Route{}, err
 	}
-	_, accepted, err := o.Index.VerifyTarget(image.SourceAuthority(), r)
+	anchor, err := c.registration(ctx, image, r, o.Index)
+	if err != nil {
+		return Route{}, err
+	}
+	accepted, err := anchor.VerifyAccepted(r.AcceptedRoute, f.ID, o.Index.Target)
 	if err != nil {
 		return Route{}, err
 	}
 	if accepted.BlockAnchor != f.Head || f.Outbox == nil || accepted.Outbox != *f.Outbox || accepted.ProofConfigHash != f.ProofConfigHash || accepted.BatchCommitment != f.BatchCommitment {
 		return Route{}, errors.New("finalized record differs from authenticated opening")
+	}
+	if err := ctx.Err(); err != nil {
+		return Route{}, err
 	}
 	return r, nil
 }
