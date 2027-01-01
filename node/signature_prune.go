@@ -119,23 +119,9 @@ func (n *History) CheckSignatureRelease(ctx context.Context, start, end uint64, 
 }
 
 func (n *History) releaseCertificate(id common.Hash) (finalizedRangeEvidence, error) {
-	var f finalizedRangeEvidence
-	raw, err := n.cl.Get(finalityEvidenceKey(id))
+	f, err := readFinalizedCertificate(n.cl, n.image.NetworkInstanceID(), id)
 	if err != nil {
 		return f, err
-	}
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return f, err
-	}
-	_, last, err := f.span()
-	if err != nil ||
-		f.Route == (common.Hash{}) ||
-		last.NetworkInstanceID != n.image.NetworkInstanceID() ||
-		f.Record.ID != id ||
-		f.Record.RegisteredID == (common.Hash{}) ||
-		f.Record.Head.BlockID != last.LastBlockID ||
-		f.Record.Head.H != last.EndHeight {
-		return f, errors.New("invalid retained signature release certificate")
 	}
 	if signing, err := n.verifyInstalledFinality(&f); err != nil || !signing {
 		return f, errors.Join(err, errors.New("checkpoint lacks historical signer approval"))
@@ -170,27 +156,14 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 		return err
 	}
 	// Reopen the persisted certificate before replacing any native authentication.
-	raw, err := n.cl.Get(finalityEvidenceKey(id))
+	cert, err := n.releaseCertificate(id)
 	if err != nil {
 		return err
 	}
-	var cert finalizedRangeEvidence
-	if err = json.Unmarshal(raw, &cert); err != nil {
-		return err
-	}
-	commitment, err := s.ID()
-	if err != nil ||
-		!cert.Manifests.Equal(s) ||
-		cert.Record.BatchCommitment != commitment ||
-		cert.Record.ID != id ||
-		cert.Route == (common.Hash{}) ||
-		cert.Record.Outbox == nil ||
-		cert.Record.RegisteredID == (common.Hash{}) {
+	if !cert.Manifests.Equal(s) {
 		return errors.New("retained certificate differs from pruning target")
 	}
-	if signing, err := n.coordinator.verifyFinality(n.image, &cert); err != nil || !signing {
-		return errors.Join(err, errors.New("signature retirement requires historical signer approval"))
-	}
+	commitment := cert.Record.BatchCommitment
 	rows := n.cl.NewBatch()
 	defer rows.Close()
 	for h := m.StartHeight; ; h++ {
@@ -205,7 +178,7 @@ func (n *Node) PruneSignatureBatch(ctx context.Context, coverage da.RecoveryCove
 		}
 	}
 	p.Through, p.AcceptedID, p.Archives = m.EndHeight, id, archives
-	raw, err = json.Marshal(p)
+	raw, err := json.Marshal(p)
 	if err != nil {
 		return err
 	}
@@ -251,15 +224,24 @@ func (n *Node) releaseHeight(rows ethdb.Batch, h uint64, id common.Hash, p *Sign
 	if err := rows.Put(storage.FinalizedReplayKey(h), append(id.Bytes(), digest[:]...)); err != nil {
 		return err
 	}
-	for _, key := range [][]byte{storage.AuthenticatedReplayKey(h), storage.SignatureReplayKey(h)} {
-		if err := rows.Delete(key); err != nil {
-			return err
-		}
+	if err := rows.Delete(storage.AuthenticatedReplayKey(h)); err != nil {
+		return err
 	}
 	key := storage.SignatureSidecarKey(h)
 	has, err := n.cl.Has(key)
 	if err != nil || !has {
 		return err
+	}
+	// A native row could carry proof coverage before it needed a replay
+	// reference. Publish that binding atomically with sidecar removal.
+	proof, err := n.evidenceRange(signatureCoverageKey(h))
+	if err != nil {
+		return err
+	}
+	if proof.ID != (common.Hash{}) {
+		if err := rows.Put(storage.SignatureReplayKey(h), append(proof.ID.Bytes(), digest[:]...)); err != nil {
+			return err
+		}
 	}
 	raw, err := n.cl.Get(key)
 	if err != nil {

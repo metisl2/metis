@@ -47,7 +47,7 @@ In the tables, `+` denotes byte concatenation, double quotes enclose literal ASC
 | `"sig-sidecar/" + BE64(H)` | RecordHash, ordered native signatures and historical role algorithm selectors. NORMAL reveal openings use the Candidate references into the public-key and PoP stores. Fault records retain their exact detached witnesses. | [Signed reconstruction](replay.go) |
 | `"accepted-replay/" + BE64(H)` | RecordHash for a height installed through the authenticated Accepted replay workflow. | [Finalized replay](../node/finalized_replay.go) |
 | `"signature-artifact/" + ArtifactID` | Canonical SSZ proof verified against the entire historical journal. | [Range installation](../node/signature_range.go) |
-| `"signature-replay/" + BE64(H)`, `"finalized-replay-ref/" + BE64(H)` | ArtifactID or AcceptedID followed by the canonical RecordHash for a range-installed height. Both references may coexist when an independent proof supports signing and an observer certificate authenticates replay. | [Verified replay](../node/finalized_replay.go) |
+| `"signature-replay/" + BE64(H)`, `"finalized-replay-ref/" + BE64(H)` | ArtifactID or AcceptedID followed by the canonical RecordHash for a range-installed height. Keep both bindings on unsigned rows covered by both kinds of evidence, in either installation order. Native sidecar release also binds any installed independent proof in the same batch. | [Verified replay](../node/finalized_replay.go) |
 | `"recovered-publication"` | JSON descriptor for the offline workspace. `Target` names the proved AcceptedID and `Through` the last published complete endpoint. The workspace switch exposes the descriptor with its CL/EL generation. | [Recovery](../node/recovery.go) |
 | `"history-evidence-part/" + Keccak256(page)` | Immutable JSON records for L1 ancestors, referenced block data and ordered publication ranges. Sync before referencing pages in a descriptor. A page alone grants no authority. Retain every referenced page with its generation for reauthentication on open. | [Evidence storage](../internal/publication/storage.go) |
 | `"installed-finality/" + AcceptedID`, `"finalized-manifest/" + BatchCommitment` | JSON certificate with the verified route, Accepted endpoint, registration and ordered Manifests. The serving key stores their concatenated 256-byte ABI encodings. | [Range installation](../node/signature_range.go) |
@@ -117,7 +117,16 @@ The CL database also uses the delivery authorization key layout to retain authen
 
 ### Settlement observations
 
-The node opens Pebble at `<data-dir>/l1-settlement` with its approved route and Ethereum fork settings. The [publication index](../internal/l1sync/da_index.go) uses the following derived keys.
+The node opens Pebble at `<data-dir>/l1-settlement` with its approved route and Ethereum fork settings. The [finality index](../internal/l1sync/settlement.go) stores the following pairs for authenticated Accepted endpoints.
+
+| Key | Contents |
+| --- | --- |
+| `"final:" + BE64(H)` | JSON `finalizedRecord` containing the selected FinalizedRange with its historical ProofConfigHash and Outbox, registration execution point and Beacon slot. |
+| `"proof:" + AcceptedID + RegisteredID` | JSON `publication.Index` containing the exact finality and Registry openings, registration, both IDs and Accepted storage evidence. Keep alternative registrations under separate keys. |
+
+[Startup](../internal/l1sync/sync.go) reauthenticates each selected record from its corresponding proof against the configured deployment and historical rules. It checks the registration slot and execution point before publishing any prefix. A missing or mismatched opening blocks startup even when a later endpoint verifies.
+
+The [DA publication index](../internal/l1sync/da_index.go) uses the following derived keys.
 
 | Key | Contents |
 | --- | --- |
@@ -231,5 +240,7 @@ Publication progress keys share the prefix `P`, defined as `hex(profile) + "/" +
 On a [verified branch extension](../internal/executorrun/live.go), including after restart, each repair marker must resolve to a ready `live/` intent or reconciliation stops. A retry rechecks the staged proof and remote RootRef before [conditionally replacing](../executor/publication/store.go) an explicit JSON `null` in `live.json`. A missing pointer or unavailable proof keeps the repair pending. Successful restoration or an existing non-null pointer clears the marker without overwriting another writer's publication. A new rewind rebuilds the markers from the surviving intents.
 
 Back up the entire `.publication` ledger with its index and the staged files referenced by `live/` and `material/`. The marker contains no proof bytes. For missing objects in the bound bucket, follow [Recover Live Discovery](../cmd/metis-executor/publication.md#recover-live-discovery).
+
+When state rotation moves the execution anchor, startup checks every gap in the signed sidecars above the imported snapshot through the new anchor. Each such height must have a verified replay binding. A coverage index alone cannot restore a missing binding. An attached finalized certificate must still match the retained replay and authentication commitments when another proof authorizes replay.
 
 Signature retirement stores the CL cursor at `signature-prune-progress`. Every reclaimed height retains its canonical record and a finalized replay identity. The CL batch releases sidecars and eligible PoPs together with its cursor and one `"signature-archive-coverage/" + BatchCommitment` receipt recording both verified failure domains, the interval and AcceptedID. A range of several Batches has no per-Batch receipt. `signature-pin/<owner>` stores two big-endian uint64 heights, inclusive. The local Signer Journal atomically seals `signing-retirement` and removes reconciled rows for completed heights. Active height duties bind their parent BlockID under `signing-parent/<H>`. Its retirement SSZ fields are defined in the [DA and replay specification](../spec/da-proven-replay.json). See [signer restart requirements](../docs/guides/full-and-archive.md#restarting-a-retired-signer).

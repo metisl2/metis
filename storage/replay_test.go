@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -87,6 +88,46 @@ func TestCanonicalHistoryStorage(t *testing.T) {
 			}
 			if _, err := ReadSignedHeader(db, height); err == nil {
 				t.Fatal("substituted replay opened retained sidecar")
+			}
+		})
+	}
+}
+
+func TestWalkUnsignedHeights(t *testing.T) {
+	t.Parallel()
+	db := rawdb.NewMemoryDatabase()
+	defer func() { _ = db.Close() }()
+	for _, h := range []uint64{1, 4, 5, 7, 10} {
+		if err := db.Put(SignatureSidecarKey(h), []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// H3 and H6 have no references at all. Multiple references at H8
+	// must not cause repeated checks. H10 is prepared beyond the head.
+	for _, key := range [][]byte{AuthenticatedReplayKey(2), SignatureReplayKey(8), FinalizedReplayKey(8)} {
+		if err := db.Put(key, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name           string
+		after, through uint64
+		want           []uint64
+	}{
+		{"genesis", 0, 9, []uint64{2, 3, 6, 8, 9}},
+		{"snapshot", 3, 8, []uint64{6, 8}},
+		{"signed", 3, 5, nil},
+		{"at snapshot", 3, 3, nil},
+		{"no remaining sidecar", 10, 12, []uint64{11, 12}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []uint64
+			err := WalkUnsignedHeights(t.Context(), db, tc.after, tc.through, func(h uint64) error {
+				got = append(got, h)
+				return nil
+			})
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatal("unsigned heights", got, "want", tc.want, err)
 			}
 		})
 	}

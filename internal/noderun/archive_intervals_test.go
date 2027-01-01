@@ -13,6 +13,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethdb/pebble"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/consensus"
@@ -222,10 +223,44 @@ func (d archiveIntervals) checkRotation(t *testing.T) {
 	t.Setenv("METIS_RECOVERY_APPROVAL", pin)
 	n, err = node.OpenNode(dir, img)
 	checkArchiveError(t, err)
-	defer func() { checkArchiveError(t, n.Close()) }()
 	if n.Head() != head || n.Halted() || !n.Recovered(2, f.ID) {
 		t.Fatal("reapproval did not restore the unchanged signed suffix")
 	}
+	checkArchiveError(t, n.Close())
+	t.Run("missing reference", func(t *testing.T) {
+		// Leave H1 covered by an independent proof, but no signed row or
+		// online authority at the rotation anchor H2.
+		n, err := node.OpenNode(dir, img)
+		checkArchiveError(t, err)
+		d.installOfflineProof(t, n, 1)
+		checkArchiveError(t, n.Close())
+		t.Setenv("METIS_RECOVERY_APPROVAL", "")
+		if cold, err := node.OpenNode(dir, img); err == nil {
+			_ = cold.Close()
+			t.Fatal("partial independent coverage reopened an unapproved prefix")
+		} else if !strings.Contains(err.Error(), "approved finalized publication") {
+			t.Fatal(err)
+		}
+		db, err := pebble.New(filepath.Join(dir, "genesis", "cl"), 16, 16, "", false)
+		checkArchiveError(t, err)
+		for _, key := range [][]byte{storage.SignatureReplayKey(2), storage.FinalizedReplayKey(2), storage.SignatureSidecarKey(2)} {
+			if ok, err := db.Has(key); ok || err != nil {
+				t.Fatal("unexpected H2 authority", key, err)
+			}
+		}
+		if ok, err := db.Has(storage.AuthenticatedReplayKey(2)); !ok || err != nil {
+			t.Fatal("missing initial H2 reference", err)
+		}
+		checkArchiveError(t, db.Delete(storage.AuthenticatedReplayKey(2)))
+		checkArchiveError(t, db.SyncKeyValue())
+		checkArchiveError(t, db.Close())
+		if cold, err := node.OpenNode(dir, img); err == nil {
+			_ = cold.Close()
+			t.Fatal("reopened rotated history with no H2 authority")
+		} else if !strings.Contains(err.Error(), "missing replay authentication at height 2") {
+			t.Fatal(err)
+		}
+	})
 }
 
 func (d archiveIntervals) openings(t *testing.T) string {
@@ -239,6 +274,17 @@ func (d archiveIntervals) openings(t *testing.T) string {
 		checkArchiveError(t, os.WriteFile(filepath.Join(dir, filepath.Base(path)), raw, 0600))
 	}
 	return dir
+}
+
+func (d archiveIntervals) installOfflineProof(t *testing.T, n *node.Node, end uint64) historyFixtureVerifier {
+	t.Helper()
+	j, err := da.InstalledSignatureJournal(t.Context(), 1, end, 1, d.s.image.Schedule, d.s.node.Records())
+	checkArchiveError(t, err)
+	id := common.Hash{1}
+	proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: id, VerifyingKeyID: id, FormatID: id, PublicValues: j.Bytes(), Proof: []byte{9}}
+	v := historyFixtureVerifier{j}
+	checkArchiveError(t, n.InstallSignatureRange(t.Context(), v, &proof, nil))
+	return v
 }
 
 func (d archiveIntervals) checkOfflineProof(t *testing.T) {
@@ -278,12 +324,7 @@ func (d archiveIntervals) checkOfflineProof(t *testing.T) {
 	// destination only receives the approved observer replay and these proofs.
 	for _, end := range []uint64{0, 1, 2} {
 		if end > 0 {
-			j, err := da.InstalledSignatureJournal(ctx, 1, end, 1, src.image.Schedule, src.node.Records())
-			checkArchiveError(t, err)
-			id := common.Hash{1}
-			proof := protocol.ProofArtifact{Kind: protocol.SignatureRangeProof, ProgramID: id, VerifyingKeyID: id, FormatID: id, PublicValues: j.Bytes(), Proof: []byte{9}}
-			v := historyFixtureVerifier{j}
-			checkArchiveError(t, n.InstallSignatureRange(ctx, v, &proof, nil))
+			v := d.installOfflineProof(t, n, end)
 			checkArchiveError(t, n.Close())
 			n = open()
 			retained, err := n.History().SignatureEvidence(end)
@@ -291,7 +332,7 @@ func (d archiveIntervals) checkOfflineProof(t *testing.T) {
 			if retained == nil {
 				t.Fatal("missing installed proof")
 			}
-			checkArchiveError(t, v.Verify(ctx, j, retained))
+			checkArchiveError(t, v.Verify(ctx, v.journal, retained))
 		}
 		for h := uint64(1); h <= 2; h++ {
 			if _, err := n.Records().InstalledRecord(h); !errors.Is(err, storage.ErrSignedRecordUnavailable) {

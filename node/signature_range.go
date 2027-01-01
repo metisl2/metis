@@ -141,17 +141,36 @@ type finalizedRangeEvidence struct {
 	Manifests da.SettledManifests
 }
 
-// span checks the retained manifests against the record's commitment and
-// returns the first and last of them.
-func (f *finalizedRangeEvidence) span() (first, last da.BatchManifest, err error) {
+// readFinalizedCertificate checks the stored identity, ordered commitments
+// and endpoint. Each use still authenticates the L1 opening and the authority
+// it requires for observation, replay or release.
+func readFinalizedCertificate(db ethdb.KeyValueReader, network, id common.Hash) (finalizedRangeEvidence, error) {
+	var f finalizedRangeEvidence
+	raw, err := storage.ReadRequired(db, finalityEvidenceKey(id))
+	if err != nil {
+		return f, err
+	}
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return f, err
+	}
+	return f, f.checkIdentity(network, id)
+}
+
+func (f *finalizedRangeEvidence) checkIdentity(network, id common.Hash) error {
 	if err := f.Manifests.Check(); err != nil {
-		return first, last, err
+		return err
 	}
-	id, err := f.Manifests.ID()
-	if err != nil || id != f.Record.BatchCommitment {
-		return first, last, errors.Join(err, errors.New("manifests differ from the Accepted record"))
+	commitment, err := f.Manifests.ID()
+	if err != nil || commitment != f.Record.BatchCommitment {
+		return errors.Join(err, errors.New("manifests differ from the Accepted record"))
 	}
-	return f.Manifests.First(), f.Manifests.Last(), nil
+	last := f.Manifests.Last()
+	if id == (common.Hash{}) || f.Record.ID != id || f.Record.RegisteredID == (common.Hash{}) ||
+		f.Route == (common.Hash{}) || f.Record.Outbox == nil || last.NetworkInstanceID != network ||
+		f.Record.Head.H != last.EndHeight || f.Record.Head.BlockID != last.LastBlockID {
+		return errors.New("retained finalized evidence mismatch")
+	}
+	return nil
 }
 
 func (f *finalizedRangeEvidence) journal(schedule protocol.Schedule) (protocol.SignaturePublicValues, error) {
@@ -421,19 +440,12 @@ func (n *Node) hasFinalizedCertificate(s da.SettledManifests, id common.Hash, en
 		return false, err
 	}
 	if ref == (protocol.HistoryEvidenceRange{Start: m.StartHeight, End: m.EndHeight, ID: id}) {
-		raw, err := n.cl.Get(finalityEvidenceKey(end.ID))
+		prior, err := readFinalizedCertificate(n.cl, n.image.NetworkInstanceID(), end.ID)
 		if err != nil {
-			return false, err
-		}
-		var prior finalizedRangeEvidence
-		if err := json.Unmarshal(raw, &prior); err != nil {
 			return false, err
 		}
 		if prior.Route != route ||
 			!prior.Manifests.Equal(s) ||
-			prior.Record.ID != end.ID ||
-			prior.Record.BatchCommitment != id ||
-			prior.Record.Outbox == nil ||
 			*prior.Record.Outbox != outbox ||
 			installed.BlockAnchor() != prior.Record.Head {
 			return false, errors.New("retained certificate differs from finalized view")
@@ -915,9 +927,8 @@ func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicV
 		return err
 	}
 	for h := j.StartHeight; ; h++ {
-		// Observation-only coverage cannot replace a journal-capable proof.
-		if h <= intent.Parent.H && (intent.Finalized == nil || intent.canSign) {
-			if err := n.replaceProofReference(batch, h, intent); err != nil {
+		if h <= intent.Parent.H {
+			if err := n.bindReplayReference(batch, h, intent); err != nil {
 				return err
 			}
 		}
@@ -930,16 +941,15 @@ func (n *Node) indexRangeCoverage(batch ethdb.Batch, j protocol.SignaturePublicV
 	}
 }
 
-// A standalone proof can authenticate signing even when the original
-// replay depended on observer-only finality. Preserve that dependency and
-// bind the new proof to the same record in the coverage batch.
-func (n *Node) replaceProofReference(batch ethdb.Batch, h uint64, intent *rangeInstallIntent) error {
+// Bind each kind of evidence to the same installed unsigned input. Approval
+// can change after installation, so neither kind supersedes the other.
+// A native signature retains its own custody until explicit release.
+func (n *Node) bindReplayReference(batch ethdb.Batch, h uint64, intent *rangeInstallIntent) error {
 	key := storage.SignatureReplayKey(h)
-	sources := [][]byte{key}
-	if intent.Finalized == nil {
-		sources = append(sources, storage.FinalizedReplayKey(h))
+	if intent.Finalized != nil {
+		key = storage.FinalizedReplayKey(h)
 	}
-	for _, source := range sources {
+	for _, source := range [][]byte{storage.SignatureReplayKey(h), storage.FinalizedReplayKey(h)} {
 		has, err := n.cl.Has(source)
 		if err != nil {
 			return err
@@ -951,19 +961,8 @@ func (n *Node) replaceProofReference(batch ethdb.Batch, h uint64, intent *rangeI
 		if err != nil {
 			return errors.Join(err, errors.New("invalid installed proof reference"))
 		}
-		if intent.Finalized != nil {
-			if err := batch.Delete(key); err != nil {
-				return err
-			}
-			key = storage.FinalizedReplayKey(h)
-		}
 		return batch.Put(key, append(intent.Artifact.Bytes(), digest[:]...))
 	}
-	if intent.Finalized != nil {
-		return nil
-	}
-	// A signed height needs no new dependency. Offline unsigned heights
-	// have the canonical digest alone, with no online proof to replace.
 	accepted := storage.AuthenticatedReplayKey(h)
 	if has, err := n.cl.Has(accepted); err != nil || !has {
 		return err
@@ -1195,7 +1194,7 @@ func (n *Node) restoreEvidenceRange(ctx context.Context) error {
 		return err
 	}
 	if f := intent.Finalized; f != nil {
-		if _, _, err := f.span(); err != nil || intent.Artifact != f.Record.ID {
+		if err := f.checkIdentity(n.image.NetworkInstanceID(), intent.Artifact); err != nil {
 			return errors.Join(err, errors.New("invalid pending finalized range"))
 		}
 		if intent.canSign, err = n.coordinator.verifyFinality(n.image, f); err != nil {

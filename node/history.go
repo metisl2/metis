@@ -70,13 +70,16 @@ func (n *Node) authenticatedReplay(h uint64, use replayUse) (protocol.ReplayReco
 	if !errors.Is(err, storage.ErrSignedRecordUnavailable) {
 		return r, err
 	}
-	raw, err := n.working().retainedReplay(h, use)
-	if err != nil {
+	raw, err := n.working().retainedReplay(h, use, nil)
+	if err != nil && !replayApprovalMissing(err) {
 		return r, err
 	}
 	if raw == nil {
 		scope := n.recovery.at(h)
 		if !scope.unsigned || (use == reconcileSigner && !scope.signing) {
+			if err != nil {
+				return r, err
+			}
 			return r, errors.New("missing authenticated online history for signer")
 		}
 		if err := n.recovery.policy.Check(scope.end); err != nil {

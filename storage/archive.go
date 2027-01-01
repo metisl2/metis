@@ -269,32 +269,38 @@ func SignatureReplayKey(h uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte(signatureReplayPrefix), h)
 }
 
-// WalkReplayReferences visits retained unsigned heights in (after, through].
-// A height with supplemental evidence may be visited for both references.
-func WalkReplayReferences(db ethdb.Iteratee, after, through uint64, visit func(uint64) error) error {
-	for _, prefix := range []string{authenticatedReplayPrefix, finalizedReplayPrefix, signatureReplayPrefix} {
-		rows := db.NewIterator([]byte(prefix), binary.BigEndian.AppendUint64(nil, after+1))
-		for rows.Next() {
-			if len(rows.Key()) != len(prefix)+8 {
-				rows.Release()
-				return errors.New("invalid replay reference key")
-			}
-			h := binary.BigEndian.Uint64(rows.Key()[len(prefix):])
-			if h > through {
-				break
-			}
-			if err := visit(h); err != nil {
-				rows.Release()
-				return err
-			}
+// WalkUnsignedHeights visits every gap between native sidecars in
+// (after, through]. Walking references alone would miss a height whose
+// last reference was lost. Only keys are needed for the signed heights.
+func WalkUnsignedHeights(ctx context.Context, db ethdb.Iteratee, after, through uint64, visit func(uint64) error) error {
+	if through <= after {
+		return nil
+	}
+	rows := db.NewIterator([]byte(recordPrefix), binary.BigEndian.AppendUint64(nil, after+1))
+	defer rows.Release()
+	signed := rows.Next()
+	for h := after; h < through; {
+		h++
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		err := rows.Error()
-		rows.Release()
-		if err != nil {
+		if signed {
+			key := rows.Key()
+			if len(key) != len(recordPrefix)+8 {
+				return errors.New("invalid signed record key")
+			}
+			if binary.BigEndian.Uint64(key[len(recordPrefix):]) == h {
+				signed = rows.Next()
+				continue
+			}
+		} else if err := rows.Error(); err != nil {
+			return err
+		}
+		if err := visit(h); err != nil {
 			return err
 		}
 	}
-	return nil
+	return rows.Error()
 }
 
 func HasAuthenticatedReplay(db ethdb.Iteratee) (bool, error) {

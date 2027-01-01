@@ -353,12 +353,12 @@
     "localFinality": {
       "identity": ["SettlementInstance", "AcceptedID", "RegisteredID", "HistoryVersion", "ProofConfigHash", "BatchCommitment", "Head", "Outbox"],
       "retain": ["NativeFinality", "RegistryOpening", "Registration", "AcceptedEvidence", "OrderedManifests"],
-      "verify": "Reopen each native proof under its historical deployment. Check the canonical replay and authentication commitments at installation, intent recovery and restart. Require signer authority for every retired signing dependency."
+      "verify": "Reopen each native proof under its historical deployment. Check the canonical replay and all Batch authentication commitments at installation, intent recovery and restart even when another authority permits replay. Require authentication for every retained unsigned height above the imported snapshot, including the prefix skipped by state rotation. Require signer authority for every retired signing dependency."
     },
     "developmentAdmission": {"maximumSignatureRangeHeights": 1024, "maximumStagedBytes": 536870912, "maximumConcurrentSuffixDownloads": 1},
     "publishBoundary": "verified complete interval, durable evidence and all missing CL/EL successors, single Common Head publication",
     "snapshotOverlap": "reconstruct a Genesis-starting prefix to the exact authenticated snapshot head before suffix download and installation, carry unpublished CL observations beyond the installed source, and require alternate evidence if the range parent is unavailable",
-    "evidenceReplacement": "Atomically rebind covered proof-dependent heights and preserve uncovered dependencies and independent signature custody. Retain independent reconciliation references alongside observer certificates in either order. Recheck signer approval when completing a pending installation.",
+    "evidenceReplacement": "Atomically rebind covered proof-dependent heights and preserve uncovered dependencies and independent signature custody. Keep independent Signature Proof bindings alongside observer and signer certificates in either order, including when releasing native sidecars. Only verified coverage can replace a withdrawn replay or reconciliation approval. Recheck signer approval when completing a pending installation.",
     "standaloneFinality": false
   },
   "signatureRetention": {

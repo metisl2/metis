@@ -3,7 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -62,27 +61,40 @@ func (n *workingState) storedReplay(height uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	var approved []byte
 	if offline && (n.restoring == nil || n.restoring.at(height).unsigned) {
-		ref, err := n.cl.Get(storage.AuthenticatedReplayKey(height))
-		if err != nil {
-			return nil, err
+		approved, err = n.cl.Get(storage.AuthenticatedReplayKey(height))
+		if err != nil || len(approved) != common.HashLength {
+			return nil, errors.Join(err, errors.New("invalid Accepted replay identity"))
 		}
-		return n.boundReplay(height, ref)
 	}
-	raw, err := n.retainedReplay(height, observeHistory)
+	raw, err := n.retainedReplay(height, observeHistory, approved)
 	if err == nil && raw == nil && offline {
 		return nil, errors.New("missing approved finalized publication for unsigned replay")
 	}
 	return raw, err
 }
 
+func replayApprovalMissing(err error) bool {
+	return errors.Is(err, errObserverOnly) || errors.Is(err, publication.ErrSignatureAuthPending)
+}
+
 // Cold recovery and journal reconciliation must agree on the binding at
-// each height. Only lack of authority can defer a verified certificate to
-// an independent proof. A missing proof preserves the original denial.
-func (n *workingState) retainedReplay(height uint64, use replayUse) ([]byte, error) {
+// each height. An approved offline opening or an independent proof can
+// supply missing authority, but cannot excuse an invalid certificate.
+func (n *workingState) retainedReplay(height uint64, use replayUse, approved []byte) ([]byte, error) {
 	var denied error
 	var raw []byte
 	var binding common.Hash
+	authorized := approved != nil
+	if authorized {
+		var err error
+		raw, err = n.boundReplay(height, approved)
+		if err != nil {
+			return nil, err
+		}
+		binding = common.Hash(approved)
+	}
 	for _, final := range []bool{true, false} {
 		key := storage.SignatureReplayKey(height)
 		if final {
@@ -106,16 +118,24 @@ func (n *workingState) retainedReplay(height uint64, use replayUse) ([]byte, err
 			}
 			binding = digest
 		} else if digest != binding {
-			return nil, errors.New("independent proof differs from finalized replay identity")
+			return nil, errors.New("installed replay references disagree on record identity")
+		}
+		// A missing standalone artifact cannot invalidate an approved
+		// certificate. Its reference must still name the same replay.
+		if !final && authorized {
+			continue
 		}
 		err = n.checkRetainedRange(height, id, final, use)
-		if final && (errors.Is(err, errObserverOnly) || errors.Is(err, publication.ErrSignatureAuthPending)) {
+		if final && replayApprovalMissing(err) {
 			denied = err
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
+		authorized = true
+	}
+	if authorized {
 		return raw, nil
 	}
 	return nil, denied
@@ -210,9 +230,6 @@ func (n *workingState) checkRetainedRange(height uint64, id common.Hash, finaliz
 }
 
 func (v *History) verifyInstalledFinality(f *finalizedRangeEvidence) (bool, error) {
-	if f.Record.Outbox == nil {
-		return false, errors.New("missing retained Outbox")
-	}
 	anchor := protocol.StateAnchor{BlockAnchor: f.Record.Head, Outbox: *f.Record.Outbox}
 	if _, match, err := v.MatchAnchor(anchor); err != nil || match != AnchorMatched {
 		return false, errors.Join(err, errors.New("retained finalized endpoint differs from installed history"))
@@ -226,17 +243,11 @@ func (n *workingState) openRetainedRange(id common.Hash, finalized bool) (retain
 	var j protocol.SignaturePublicValues
 	var err error
 	if finalized {
-		raw, errRead := storage.ReadRequired(n.cl, finalityEvidenceKey(id))
+		cert, errRead := readFinalizedCertificate(n.cl, n.image.NetworkInstanceID(), id)
 		if errRead != nil {
 			return r, errRead
 		}
-		f = new(finalizedRangeEvidence)
-		if err := json.Unmarshal(raw, f); err != nil {
-			return r, err
-		}
-		if _, _, err := f.span(); err != nil || f.Record.ID != id || f.Record.RegisteredID == (common.Hash{}) || f.Route == (common.Hash{}) {
-			return r, errors.Join(err, errors.New("retained finalized evidence mismatch"))
-		}
+		f = &cert
 		if r.signing, err = n.verifyInstalledFinality(f); err != nil {
 			if !errors.Is(err, publication.ErrSignatureAuthPending) {
 				return r, err

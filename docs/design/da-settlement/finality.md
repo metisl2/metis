@@ -139,16 +139,25 @@ new submissions does not revoke historical verification. A later release has
 no authority over an earlier interval. Approval to replay without signature
 sidecars and approval to reconcile a signing journal are separate decisions.
 Authenticated observation suffices to compare conflicting statements.
-Keep the independent Signature Proof reference for each proof-dependent
-record and the observer certificate with its range coverage in either
-installation order. The proof can authorize journal reconciliation only
-over its own verified coverage. Reject
-inconsistent identities, digests and commitments. Replacement by a finalized
-reference requires signer approval, recomputed when completing a pending
-installation. Reclaiming original CL signatures and releasing custody require
-signer approval even without a local signer. Immediately before relinquishing
-Prepared custody, recheck signer approval for each Accepted interval that
-intersects the Batch, including partial overlaps in a competing partition.
+For every unsigned height, keep the independent Signature Proof reference
+and finalized certificate binding together whenever both are installed.
+Installation order and the current observer or signer approval do not
+change which bindings survive. Recheck approval when completing a pending
+installation. When releasing native signatures, bind any installed Signature
+Proof to the same replay input in the release batch.
+
+At restart, check every retained unsigned height above the imported snapshot,
+including those at or below a later state rotation anchor. Reject missing
+authentication and inconsistent replay digests. Reopen the entire bound
+finalized certificate and check every Batch commitment even if independent
+evidence authorizes the replay. A change in approval leaves a verified
+Signature Proof usable for replay and journal reconciliation over its own
+coverage. An approved certificate can authorize replay if the independent
+proof artifact is unavailable. Reclaiming original CL signatures and releasing
+custody require signer approval even without a local signer. Immediately
+before relinquishing Prepared custody, recheck signer approval for each
+Accepted interval that intersects the Batch, including partial overlaps in
+a competing partition.
 The GC watermark only bounds the eligible heights. Journal retirement still requires
 its own archive and signing checks.
 Neither supplies the native History Witness required by a Codec 1 UPDATE.

@@ -305,11 +305,14 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		return false, publication.ErrSignatureAuthPending
 	}
 	for _, tc := range []struct {
-		name          string
-		observerFirst bool
+		name             string
+		certificateFirst bool
+		signer           bool
 	}{
-		{"proof then observer", false},
-		{"observer then proof", true},
+		{"proof then observer", false, false},
+		{"observer then proof", true, false},
+		{"proof then signer", false, true},
+		{"signer then proof", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check := func(err error) {
@@ -326,9 +329,12 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 				}
 			}()
 			dst.coordinator.VerifyFinality = fixtureObserver
+			if tc.signer {
+				dst.coordinator.VerifyFinality = fixtureFinality
+			}
 			check(dst.PublishSettlement(view))
 			v, proof, load := installedTestRange(t, n, 1, 2)
-			if tc.observerFirst {
+			if tc.certificateFirst {
 				check(dst.InstallFinalizedRange(ctx, settled, load, false))
 				check(dst.InstallSignatureRange(ctx, v, &proof, nil))
 			} else {
@@ -336,6 +342,20 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 				attach, err := dst.PrepareFinalizedHistory(ctx, settled)
 				check(err)
 				check(attach())
+			}
+			artifact, err := proof.ID()
+			check(err)
+			for h := uint64(1); h <= head.H; h++ {
+				sig, cert, err := dst.History().EvidenceCoverage(h)
+				check(err)
+				proofID, proofDigest, err := storage.ReadRangeReference(dst.cl, storage.SignatureReplayKey(h))
+				check(err)
+				acceptedID, finalDigest, err := storage.ReadRangeReference(dst.cl, storage.FinalizedReplayKey(h))
+				check(err)
+				if sig.End != head.H || sig.ID != artifact || cert.ID != id || proofID != artifact ||
+					acceptedID != f.ID || proofDigest != finalDigest {
+					t.Fatal("independent coverage or binding mismatch", h, sig, cert)
+				}
 			}
 			check(dst.Close())
 			reopen := func() error {
@@ -356,9 +376,6 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 					t.Fatal("independent proof changed replay inputs", h)
 				}
 			}
-			if !tc.observerFirst {
-				return
-			}
 			if err := dst.checkRetiredPrefix(2, f.ID); !errors.Is(err, publication.ErrSignatureAuthPending) {
 				t.Fatal("independent proof authorized retirement", err)
 			}
@@ -375,9 +392,20 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 			raw, err = json.Marshal(saved)
 			check(err)
 			check(dst.cl.Put(key, raw))
+			// Model the approved offline digest at H1. The H2 commitment
+			// must still be checked before selecting either authority.
+			_, digest, err := storage.ReadRangeReference(dst.cl, storage.SignatureReplayKey(1))
+			check(err)
+			check(dst.cl.Put(storage.AuthenticatedReplayKey(1), digest[:]))
+			work := dst.fork()
+			work.restoring = &recoveredPrefix{intervals: []recoveryRange{{start: 1, end: 2, unsigned: true}}}
+			if _, err := work.storedReplay(1); err == nil || !strings.Contains(err.Error(), "manifest differs from recovered history") {
+				t.Fatal("offline approval masked damaged finalized commitment", err)
+			}
+			check(dst.cl.Delete(storage.AuthenticatedReplayKey(1)))
 			check(dst.Close())
-			if err := reopen(); err == nil || errors.Is(err, publication.ErrSignatureAuthPending) {
-				t.Fatal("ignored damaged finalized commitment", err)
+			if err := reopen(); err == nil || !strings.Contains(err.Error(), "manifest differs from recovered history") {
+				t.Fatal("independent proof masked damaged finalized commitment", err)
 			}
 		})
 	}
@@ -609,6 +637,12 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		}
 	})
 
+	// A proof installed while native signatures are still available must
+	// remain usable after release and a subsequent approval withdrawal.
+	v, proof, _ := installedTestRange(t, n, 1, 2)
+	if err := n.InstallSignatureRange(ctx, v, &proof, nil); err != nil {
+		t.Fatal(err)
+	}
 	// CL reclamation and release require signer approval even without a signer.
 	original, err := records.InstalledRecord(1)
 	if err != nil {
@@ -696,6 +730,16 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 	}
 	if signer.RetiredThrough() != 2 {
 		t.Fatal("signer fence", signer.RetiredThrough())
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	n, err = (&Coordinator{VerifyFinality: withdrawn}).Open(ctx, path, img)
+	if err != nil || n.Head().H != 3 {
+		t.Fatal("lost independent proof on signature release", err)
+	}
+	if _, _, err := n.SignatureReleaseCheckpoint(); !errors.Is(err, publication.ErrSignatureAuthPending) {
+		t.Fatal("independent proof authorized a release checkpoint", err)
 	}
 }
 
