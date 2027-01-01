@@ -90,7 +90,7 @@ func ExportInputs(ctx context.Context, out io.Writer, db, dir, source, route str
 		return err
 	}
 	parent := selected[0].Parent
-	post, err := n.Records().InstalledHeadAt(manifests.Last().EndHeight)
+	post, err := n.Records().WithContext(ctx).InstalledHeadAt(manifests.Last().EndHeight)
 	if err != nil {
 		return err
 	}
@@ -148,7 +148,7 @@ func exportBatches(ctx context.Context, n *metisnode.Node, a *da.Archive, prepar
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		parent, err := n.Records().InstalledHeadAt(p.Manifest.StartHeight - 1)
+		parent, err := n.Records().WithContext(ctx).InstalledHeadAt(p.Manifest.StartHeight - 1)
 		if err != nil {
 			return nil, err
 		}
@@ -194,7 +194,7 @@ func recoverPrepared(a *da.Archive, p da.Prepared, schedule protocol.Schedule) (
 }
 
 func rangeFacts(ctx context.Context, n *metisnode.Node, records []protocol.ReplayRecord, transitions *os.File) ([]prover.HistoryFact, error) {
-	view := n.History()
+	view := n.History().WithContext(ctx)
 	var facts []prover.HistoryFact
 	for i := range records {
 		decoded := &records[i]
@@ -250,7 +250,7 @@ func (opts ExportOptions) target(ctx context.Context, img *genesis.Image, n *met
 	if err != nil {
 		return target, err
 	}
-	if err := matchFinalizedExport(n.History(), prefix, manifests); err != nil {
+	if err := matchFinalizedExport(n.History().WithContext(ctx), prefix, manifests); err != nil {
 		return target, err
 	}
 	pinned := proof.Route()

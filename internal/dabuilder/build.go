@@ -27,6 +27,7 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		return err
 	}
 	return metisnode.WithOfflineRecords(dir, img, func(records chainview.Records) error {
+		records = records.WithContext(ctx)
 		a, err := da.OpenArchive(db, false)
 		if err != nil {
 			return err
@@ -40,8 +41,8 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		if through > records.Head().H {
 			return errors.New("requested range is not committed")
 		}
-		readInstalled := func(_ context.Context, h uint64) ([]byte, error) {
-			data, err := records.InstalledRecord(h)
+		readInstalled := func(ctx context.Context, h uint64) ([]byte, error) {
+			data, err := records.WithContext(ctx).InstalledRecord(h)
 			if errors.Is(err, chainview.ErrSignedRecordUnavailable) {
 				return nil, fmt.Errorf("signed record at H%d: %w, use an Archive", h, err)
 			}

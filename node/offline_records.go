@@ -1,13 +1,12 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
 
 	"github.com/metisl2/metis/chainview"
@@ -49,7 +48,7 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 			return err
 		}
 	}
-	var base *protocol.Head
+	var base *installedBase
 	if found, err := db.Has([]byte(snapshotBaseKey)); err != nil {
 		return err
 	} else if found {
@@ -65,7 +64,7 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 		if err != nil {
 			return err
 		}
-		base = &boundary
+		base = &installedBase{Header: saved.Base.Header, Head: boundary, Trust: saved.Trust}
 	}
 	el, err := pebble.New(filepath.Join(dir, "genesis", "el"), 16, 16, "", true)
 	if err != nil {
@@ -80,11 +79,25 @@ func WithOfflineRecords(dir string, image *genesis.Image, read func(chainview.Re
 	if header == nil || header.Root != head.ExecutionRoot {
 		return errors.New("execution header differs from the published common head")
 	}
-	return read(chainview.NewRecords(head, image, base, db, anchor, func(hash common.Hash) *types.Header {
-		number, ok := rawdb.ReadHeaderNumber(execution, hash)
-		if !ok {
-			return nil
+	// The CL and EL stores are locked read-only. No executed suffix is
+	// available to the caller, so verify every consumed record on demand.
+	n := &Node{head: head, installedBackend: &installedBackend{
+		coordinator: new(Coordinator), image: image, config: image.RuntimeChainConfig(), cl: db, el: execution, historyBase: base, base: base,
+		offline: true, authentication: newHistoryCache(func() uint64 { return 0 }), outboxDomain: image.FrozenExecution().OutboxDomain,
+	}}
+	generation, err := readStateGeneration(db)
+	if err != nil {
+		return err
+	}
+	if checkpoint := generation.Snapshot; checkpoint != nil {
+		h, err := checkpoint.head(image)
+		if err != nil {
+			return err
 		}
-		return storage.ReadExecutionHeader(execution, hash, number)
-	}))
+		n.base = &installedBase{Header: checkpoint.Base.Header, Head: h, Trust: checkpoint.Trust}
+	}
+	if err = n.reopenRecovery(context.Background(), head); err != nil {
+		return err
+	}
+	return read(n.Records())
 }
