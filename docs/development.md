@@ -340,7 +340,7 @@ Run `node spec/testvectors/scripts/anchor.mjs | cmp - spec/testvectors/da/anchor
 
 After `make contracts-build`, run `METIS_OPENINGS_EXPORT="$PWD/build/openings" go test -count=1 -timeout=45m ./node -run '^TestPublishedOpenings$'`. For unchanged inputs, `cmp build/openings/published-openings.json spec/testvectors/da/published-openings.json` must succeed. The test replays native histories, including the capacity parents, and opens the Accepted fixture’s original Genesis. Preserve signed records, full INVALID_PAYLOAD inputs and accepted carrier identities. Include the ordered private opening array in the corresponding proof input JSON.
 
-To replace the Accepted fixture, use a separate checkout and set `RUN` to the verified [Safe deployment](#development-deployments) directory. Take `accepted-range.json` and the five public Genesis files for `accepted-genesis.tar.gz` from that same run. Check the network and parent ConsensusRoot in words 0 and 10 of the 896-byte journal before replacing either input. The offsets below include the `0x` prefix. Regenerate `published-openings.json` only after installing both inputs.
+To replace the Accepted fixture, use a separate checkout and set `RUN` to the verified [Safe deployment](#development-deployments) directory. Take `accepted-range.json` and the five public Genesis files for `accepted-genesis.tar.gz` from that same run. Check the network and parent ConsensusRoot in words 0 and 10 of the 896-byte journal before replacing either input. The offsets below include the `0x` prefix. Use the [settlement fixture](../tools/da/pack-settlement-fixture.mjs) tar settings to omit host ownership, extended attributes and modification times. Regenerate `published-openings.json` only after installing both inputs.
 
 ```sh
 set -eu
@@ -353,8 +353,20 @@ jq -e --arg network "$network" --arg parent "$parent" '
   ("0x" + .publicValues[642:706]) == $parent
 ' "$RUN/accepted-range.json"
 cp "$RUN/accepted-range.json" "$vectors/accepted-range.json"
-COPYFILE_DISABLE=1 tar -czf "$vectors/accepted-genesis.tar.gz" -C "$RUN/source" \
-  authority.json commitments.json evidence.json execution.l2state manifest.json
+source_dir=$(cd "$RUN/source" && pwd)
+(
+  cd tools
+  node --input-type=module - "$source_dir" "../$vectors/accepted-genesis.tar.gz" <<'JS'
+import { create } from "tar";
+
+const [cwd, file] = process.argv.slice(2);
+await create(
+  { cwd, file, strict: true, portable: true, noMtime: true, gzip: true },
+  ["authority.json", "commitments.json", "evidence.json", "execution.l2state", "manifest.json"],
+);
+JS
+)
+go test -count=1 ./tools/replay
 
 mkdir -p build
 out=$(mktemp -d "$PWD/build/openings.XXXXXXXX")
