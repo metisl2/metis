@@ -28,8 +28,7 @@ deployer_prefund=$(node tools/bridge/accounts.mjs deployer-prefund)
 METIS_L1_DATA="$work" bash tools/l1/up.sh
 bash tools/l1/capture.sh "$work"
 node tools/da/deploy-local.mjs "$work"
-mkdir "$work/history"
-METIS_INDEXED_HISTORY=1 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_MIXED_HISTORY="$PWD/$work/history" node tools/run-go-tests.mjs ./node TestMixedHistory
+METIS_INDEXED_HISTORY=1 bash tools/l1/source-history.sh "$work" "$work/history"
 unset METIS_DA_ARCHIVE_CONFIG
 source tools/da/archive-fixture.sh "$work"
 cfg="$work/indexed.json"

@@ -19,8 +19,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
@@ -112,6 +114,7 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 	file := func(suffix string) string { return filepath.Join(dir, idx.Range+"."+suffix) }
 	in, err := jsonfile.Read[struct {
 		Prepared                 []da.Prepared
+		PublishedOpenings        []genesis.PublishedOpening
 		Facts                    []HistoryFact
 		Post                     protocol.Head
 		ParentOutbox, PostOutbox protocol.OutboxCheckpoint
@@ -130,7 +133,7 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 		Registry                                        common.Address
 	}](filepath.Join(dir, "history-route.json"))
 	check(err)
-	if len(in.Prepared) != len(counts) || len(accepted.Batches) != len(counts) || len(accepted.PublicValues) != 896 ||
+	if len(in.PublishedOpenings) != len(counts) || len(in.Prepared) != len(counts) || len(accepted.Batches) != len(counts) || len(accepted.PublicValues) != 896 ||
 		in.ParentOutbox.Present || in.PostOutbox.Present || len(in.Facts) != 1 {
 		t.Fatal("unexpected archive scope")
 	}
@@ -181,7 +184,12 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 		maximum = readProofHistory(t, file("json"))
 	}
 	position := 0
+	published := testda.GenesisPublished(t, filepath.Join(dir, "source"))
 	for i, p := range in.Prepared {
+		check(in.PublishedOpenings[i].Verify(deployment.Network, p.Parent.ConsensusRoot))
+		if in.PublishedOpenings[i].ParentPublishedAnchorRoot != published {
+			t.Fatal("wrong parent Published", i)
+		}
 		m := p.Manifest
 		id, err := m.ID()
 		check(err)
@@ -193,7 +201,7 @@ func (idx *deliveryIndex) rebuild(t *testing.T, dir string, counts []int) {
 			_, err = io.ReadFull(f, blobs[j][:])
 			check(err)
 		}
-		rows, err := da.RecoverIndexedBatch(m, blobs, p.BlobVersionedHashes, v1Schedule)
+		rows, err := da.RecoverIndexedBatch(m, blobs, p.BlobVersionedHashes, v1Schedule, published)
 		check(err)
 		stream, err := da.Unpack(blobs, int(m.EncodedLength))
 		check(err)

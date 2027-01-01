@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -41,7 +42,7 @@ func TestPreparedRetirementRequiresMatchingSidecar(t *testing.T) {
 			}
 			defer func() { _ = a.Close() }()
 			owner := SettlementTarget{Instance: common.Hash{1}}
-			policy := CollectionPolicy{Through: 2, MaxWait: time.Minute}
+			policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}
 			p, err := a.Collect(t.Context(), heads[0], owner, v1Schedule, policy, load)
 			if err != nil {
 				t.Fatal(err)
@@ -127,7 +128,7 @@ func TestPreparedKeyRevealWitnesses(t *testing.T) {
 	target := SettlementTarget{}
 	load := func(context.Context, uint64) ([]byte, error) { return raw, nil }
 	collect := func() (Prepared, error) {
-		return a.Collect(t.Context(), r.Open.Parent, target, v1Schedule, CollectionPolicy{Through: 2, MaxWait: time.Minute}, load)
+		return a.Collect(t.Context(), r.Open.Parent, target, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute}, load)
 	}
 	p, err := collect()
 	if err != nil {
@@ -194,7 +195,7 @@ func TestPreparedKeyRevealWitnesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = a.Collect(t.Context(), fault.Open.Parent, target, v1Schedule, CollectionPolicy{Through: 3, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return bad, nil })
+	_, err = a.Collect(t.Context(), fault.Open.Parent, target, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: 3, MaxWait: time.Minute}, func(context.Context, uint64) ([]byte, error) { return bad, nil })
 	if err == nil || err.Error() != "incorrect key reveal witness count" {
 		t.Fatal("admitted the wrong number of witnesses for INVALID_PAYLOAD", err)
 	}

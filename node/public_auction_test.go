@@ -737,7 +737,7 @@ func TestLosingBidDoesNotChangePublication(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, blobs, err := da.BuildBatch([][]byte{raw}, f.n.image.Schedule)
+		m, blobs, err := da.BuildBatch([][]byte{raw}, f.n.image.Schedule, f.n.image.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

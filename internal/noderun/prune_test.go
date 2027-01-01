@@ -902,6 +902,15 @@ func TestFinalizedAutomaticStateRotation(t *testing.T) {
 				t.Fatalf("committed H%d: %s", want.H, resp.Body)
 			}
 		}
+		// A retained Genesis header is not a state snapshot. A Builder
+		// can still start the next Batch at the imported state boundary.
+		if _, status, detail := recovery.readCommitted(t.Context(), 0, "opening", ""); status != http.StatusGone {
+			t.Fatalf("opening below snapshot returned %d: %s", status, detail)
+		}
+		data, status, detail := recovery.readCommitted(t.Context(), selected.H, "opening", "")
+		if status != http.StatusOK || data.head != selected || data.opening.Verify(trust.Route.Network, selected.ConsensusRoot) != nil {
+			t.Fatalf("opening at imported parent H%d returned %d: %s", selected.H, status, detail)
+		}
 		if err := recovery.bootstrap(t.Context(), filepath.Join(work, "history"), 3); err != nil {
 			t.Fatal(err)
 		}

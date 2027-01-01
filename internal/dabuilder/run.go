@@ -29,6 +29,52 @@ type commitSource struct {
 	schedule protocol.Schedule
 }
 
+func (s commitSource) material(ctx context.Context, height uint64, query string, limit int) ([]byte, error) {
+	u := fmt.Sprintf("%s/committed/%d?form=%s", strings.TrimRight(s.url, "/"), height, query)
+	for {
+		raw, err := prepared.ReadObject(ctx, u, limit)
+		// The record is already installed. Unlike a future height, a missing
+		// input needs a different source or operator repair.
+		if errors.Is(err, prepared.ErrObjectNotFound) {
+			return nil, fmt.Errorf("missing committed input at H%d (HTTP 404), restore it or use an Archive", height)
+		}
+		if errors.Is(err, prepared.ErrHistoryGone) {
+			return nil, fmt.Errorf("material at H%d: %w, use an Archive", height, err)
+		}
+		if !prepared.TemporarilyUnavailable(err) {
+			return raw, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s commitSource) opening(ctx context.Context, parent protocol.Head) (genesis.PublishedOpening, error) {
+	var entry struct {
+		Head    protocol.Head
+		Opening genesis.PublishedOpening
+	}
+	// 256 siblings plus a bitmap, hex encoded, and a complete Head.
+	raw, err := s.material(ctx, parent.H, "opening", 32<<10)
+	if err != nil {
+		return genesis.PublishedOpening{}, err
+	}
+	if err = json.Unmarshal(raw, &entry); err != nil {
+		return genesis.PublishedOpening{}, err
+	}
+	if entry.Head != parent {
+		return genesis.PublishedOpening{}, errors.New("opening parent differs from selected commit")
+	}
+	return entry.Opening, nil
+}
+
+func (s commitSource) anchor(ctx context.Context, h uint64, plan common.Hash) ([]byte, error) {
+	return s.material(ctx, h, "anchor&plan="+plan.Hex(), genesis.AnchorSSZBytes)
+}
+
 func (s commitSource) read(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
 	return s.readCommit(ctx, height, false)
 }
@@ -105,28 +151,25 @@ func (s commitSource) verifyGenesis(ctx context.Context, img *genesis.Image) err
 	return nil
 }
 
-func (s commitSource) next(ctx context.Context, height uint64) ([]byte, error) {
-	_, raw, err := s.wait(ctx, height)
-	return raw, err
-}
+var errCollectionPaused = errors.New("collection paused")
 
-func (s commitSource) wait(ctx context.Context, height uint64) (protocol.Head, []byte, error) {
+func (s commitSource) next(ctx context.Context, height uint64, first bool) ([]byte, error) {
 	for {
-		if s.capacity != nil && !s.capacity.space() {
-			select {
-			case <-ctx.Done():
-				return protocol.Head{}, nil, context.Cause(ctx)
-			case <-time.After(time.Second):
-				continue
-			}
+		if err := s.capacity.beforeRecord(ctx, first); err != nil {
+			return nil, err
 		}
-		head, raw, err := s.read(ctx, height)
+		_, raw, err := s.read(ctx, height)
+		if err == nil && first {
+			// Avoid starting a potentially blocking opening read after
+			// losing the slot while waiting for the first signed record.
+			err = s.capacity.beforeRecord(ctx, true)
+		}
 		if !prepared.TemporarilyUnavailable(err) {
-			return head, raw, err
+			return raw, err
 		}
 		select {
 		case <-ctx.Done():
-			return protocol.Head{}, nil, context.Cause(ctx)
+			return nil, context.Cause(ctx)
 		case <-time.After(time.Second):
 		}
 	}
@@ -148,6 +191,28 @@ func (c *Capacity) canCollect(head, parent protocol.Head, deadline time.Time) bo
 		return true
 	}
 	return c.canStart()
+}
+
+// A new Batch needs a backlog slot. A durable prefix already holds its
+// slot and can wait for disk space until its original deadline.
+func (c *Capacity) beforeRecord(ctx context.Context, first bool) error {
+	if c == nil {
+		return context.Cause(ctx)
+	}
+	if first {
+		if !c.canStart() {
+			return errCollectionPaused
+		}
+		return context.Cause(ctx)
+	}
+	for !c.space() {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(time.Second):
+		}
+	}
+	return context.Cause(ctx)
 }
 
 func (c *Capacity) canStart() bool {
@@ -421,22 +486,19 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 		}
 		return raw, err
 	}
-	policy := da.CollectionPolicy{Through: math.MaxUint64, MaxWait: duration, Compress: true, ReadInstalled: probe}
-	// An idle read reserves neither disk space nor backlog capacity. Durable records
-	// are read from the Archive, so only the first new input needs admission.
-	paused := errors.New("collection paused")
+	policy := da.CollectionPolicy{
+		Opening: src.opening, Anchor: src.anchor, ReadInstalled: probe,
+		Through: math.MaxUint64, MaxWait: duration, Compress: true,
+		CheckCapacity: src.capacity.beforeRecord,
+	}
 	load := func(ctx context.Context, height uint64) ([]byte, error) {
-		raw, err := src.next(ctx, height)
-		if err == nil && height == head.H+1 && src.capacity != nil && !src.capacity.canStart() {
-			return nil, paused
-		}
-		return raw, err
+		return src.next(ctx, height, height == head.H+1)
 	}
 	_, err := a.Collect(collecting, head, target, src.schedule, policy, load)
 	stop(nil)
 	<-watched
 	cause := context.Cause(collecting)
-	if errors.Is(cause, changed) || errors.Is(err, paused) {
+	if errors.Is(cause, changed) || errors.Is(err, errCollectionPaused) {
 		return nil
 	}
 	if cause != nil && !errors.Is(cause, context.Canceled) {

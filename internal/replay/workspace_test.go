@@ -78,11 +78,11 @@ func signedRecoveryHistory(t *testing.T) (*genesis.Image, *node.Node, [][]byte, 
 func TestUnsignedReplayWorkspace(t *testing.T) {
 	image, signed, records, network := signedRecoveryHistory(t)
 	schedule := image.Schedule
-	manifest, blobs, err := da.BuildBatch(records, schedule)
+	manifest, blobs, err := da.BuildBatch(records, schedule, image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	inputs, err := da.RecoverBatch(manifest, blobs, schedule)
+	inputs, err := da.RecoverBatch(manifest, blobs, schedule, image.GenesisAnchorRoot())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	var batches []l1sync.BatchPublication
 	served := make(map[string][]hexutil.Bytes)
 	for i, bounds := range [][2]int{{0, 1}, {1, 2}, {2, 4}, {4, 6}} {
-		manifest, blobs, err := da.BuildBatch(records[bounds[0]:bounds[1]], schedule)
+		manifest, blobs, err := da.BuildBatch(records[bounds[0]:bounds[1]], schedule, image.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

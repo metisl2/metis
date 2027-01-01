@@ -20,7 +20,8 @@ func BenchmarkSSZControl(b *testing.B) {
 
 // Keep the original SSZ record extents and canonical round trip. Share one
 // set of obligations across dictionary, linkage and both incremental folds.
-func recoverSSZControl(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash, schedule protocol.Schedule) ([]protocol.ReplayRecord, error) {
+func recoverSSZControl(_ measurementParent, m BatchManifest, blobs []kzg4844.Blob, hashes []common.Hash) ([]protocol.ReplayRecord, error) {
+	schedule := v1Schedule
 	if (SettledManifests{m}).Check() != nil || len(blobs) != m.BlobCount() || m.VerifyBlobHashes(hashes) != nil {
 		return nil, errors.New("invalid indexed manifest")
 	}
@@ -109,7 +110,7 @@ func recoverSSZControl(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Ha
 		return nil
 	}
 	err = visitSegments(stream[segmentStreamExtentBytes:end], MaxBatchBytes-segmentStreamExtentBytes-len(stream[end:]), func(body []byte, count uint32) error {
-		return visitSegmentRecords(body, count, push)
+		return visitControlRecords(body, count, push)
 	})
 	if err != nil {
 		return nil, err
@@ -121,4 +122,25 @@ func recoverSSZControl(m BatchManifest, blobs []kzg4844.Blob, hashes []common.Ha
 		return nil, err
 	}
 	return records, nil
+}
+
+func visitControlRecords(body []byte, count uint32, visit func([]byte) error) error {
+	for range count {
+		if len(body) < segmentRecordExtentBytes {
+			return errors.New("missing record length")
+		}
+		n := binary.LittleEndian.Uint32(body)
+		body = body[segmentRecordExtentBytes:]
+		if n == 0 || n > protocol.MaxRecordBytes || uint64(n) > uint64(len(body)) {
+			return errors.New("invalid record length")
+		}
+		if err := visit(body[:n:n]); err != nil {
+			return err
+		}
+		body = body[n:]
+	}
+	if len(body) > 0 {
+		return errors.New("trailing segment bytes")
+	}
+	return nil
 }

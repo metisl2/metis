@@ -171,14 +171,14 @@
       "L": "4 + sum(22 + encodedLength) + d <= maxEncodedBytes",
       "Q": "4 + sum(q) + d <= min(maxExpandedBytes, callerLimit)",
       "R": "4 + sum(r) + d <= min(maxExpandedBytes, callerLimit)",
-      "q": "sum(4 + compactBytes) per segment, 1..maxExpandedSegmentBytes",
-      "r": "sum(4 + replayBytes) per segment, 1..maxExpandedSegmentBytes",
-      "admission": "Reserve R and r including each new dictionary entry once per Batch in R. Close a full segment before selecting the next prefix. Reserve NONE for the active segment. Use actual lengths of sealed segments.",
-      "preflight": "Check L, extent, dictionary and remaining Q before decoding a segment. Walk exactly count bounded records with tag, preceding Kind and predicate. For predicate 3 require both locator bytes, index below 16 and stage 1–7. Check the actual reveal count during restoration. Require MaxCandidateBytes in 1–8 MiB and the delivered tail at most that declaration. Check prefix, tail extent, replayBytes, segment r, exact exhaustion and remaining R before any callback from that segment. Checked arithmetic throughout. Only install after final verification."
+      "q": "sum(4 + compactBytes + anchorBytes) per segment, 1..maxExpandedSegmentBytes",
+      "r": "sum(4 + replayBytes + anchorBytes) per segment, 1..maxExpandedSegmentBytes",
+      "admission": "Derive anchorBytes from entering Published. Reserve R and r including each new dictionary entry once per Batch in R. Close a full segment before selecting the next prefix. Reserve NONE for the active segment. Use actual lengths of sealed segments.",
+      "preflight": "Check L, extent, dictionary and remaining Q before decoding a segment. Walk exactly count bounded records with tag, preceding Kind, predicate and Published. For predicate 3 require both fault locator bytes, index below 16 and stage 1–7 before any callback. Validate the actual reveal count on restoration. Skip exactly anchorBytes after compactBytes. Advance Published on NORMAL only. Require 1048576 <= MaxCandidateBytes <= 8388608, zero tail for NO_REVEAL and 1..MaxCandidateBytes delivered bytes otherwise, including predicate 1. Check prefix, tail extent, replayBytes, segment r, exact exhaustion and remaining R before any reconstruction or callback from that segment. Checked arithmetic throughout. Only install after final verification."
     },
     "segment": {
       "header": ["codecID:LE16","count:LE32","q:LE64","encodedLength:LE64"],
-      "body": "count nonempty LE32(compactBytes) || CompactRecord pairs, count > 0",
+      "body": "count entries of LE32(compactBytes) || CompactRecord || AnchorSSZ[anchorBytes], count > 0, compactBytes > 0",
       "none": "encodedLength == q",
       "zstd": "One complete frame, window <= 16777216, dictionary ID flag 0, reserved bit 0, no skippable, trailing or concatenated frame. Verify checksum and content size when present and exact output q."
     },
@@ -189,6 +189,24 @@
     "maxExpandedSegmentBytes": 16777216,
     "maxRecordBytes": 12582912,
     "maxBlobs": 256
+  },
+  "publicationAnchor": {
+    "codec": "Development DACodecVersion 1 only. Select the approved codec before decoding. No format inference.",
+    "anchorBytes": "0 if PublicationPlan == entering Published, otherwise 252",
+    "anchorSSZ": ["executionNumber:LE64", "timestamp:LE64", "executionHash:bytes32", "stateRoot:bytes32", "ethereumGenesis:bytes32", "authenticationVersion:bytes32", "beaconRoot:bytes32", "beaconSlot:LE64", "baseFee:LE256", "blobFee:LE256", "forkVersion:bytes4"],
+    "binding": "hash_tree_root(Anchor) == PublicationPlan, with the first six fields in the nested Origin container. Keep compactBytes and replayBytes exclusive of the anchor. RecordHash and AuthList use canonical inputs only.",
+    "enter": "Verify one private PublishedOpening per Batch against its first parent ConsensusRoot at namespace 9, empty key, typed SSZ value root, network-scoped path. Neither the Opening nor a mode byte is in the carrier.",
+    "advance": "NORMAL installs PublicationPlan and applies entering Published. CL-only preserves Published and Applied. Each repeated UPDATE carries its own full preimage. Segment and Blob boundaries preserve Published.",
+    "committedMaterial": {
+      "signed": {"method": "GET /committed/{height}", "future": 404, "temporarilyUnavailable": 503},
+      "opening": {"method": "GET /committed/{parentHeight}?form=opening", "fields": ["Head", "Opening"], "belowRetainedState": 410},
+      "anchor": {"method": "GET /committed/{height}?form=anchor&plan={Plan}", "mediaType": "application/octet-stream", "sszBytes": 252, "missing": 404},
+      "admission": "After reading a committed Record, stop admission on 404 or 410 for required material and report height, Plan and input. Preserve the durable prefix and original deadline. A missing required input never seals an unexpired prefix as end of source. A future Record may return 404. Retry temporary outages within the collection deadline."
+    },
+    "witness": "PublishedOpenings in Prepared order. Each object has ParentPublishedAnchorRoot and Proof. Persist the first opening with first admission, then each exact UPDATE preimage with the record and collection progress.",
+    "authority": "Safe, signed and Finalized replay all require matching native UPDATE History against the original parent, including CL-only attempts. A verified cache entry for the same parent and Plan can satisfy a retry. Public Anchor bytes alone grant no replay, signing or retirement authority.",
+    "checks": "Before decoding use the registered codec and installed BlockID and Published at startHeight - 1. Bind the Anchor to the network, Beacon fork and slot time, scheduled authentication version and Plan. Require both Beacon slot and execution number to increase on UPDATE. Compare the complete replay and Accepted endpoints before publishing state.",
+    "vectors": ["testvectors/da/anchor.json", "testvectors/da/published-openings.json"]
   },
   "compactRecord": {
     "vector": "testvectors/da/compact.json",
@@ -224,7 +242,8 @@
     "batchRef": "BatchID for per-Batch tasks. BatchCommitment for History and SettlementAggregation.",
     "settlementStatus": {"method":"GetSettlementStatus","inputs":["SettlementTarget","BatchCommitment"],"observed":["Network","BatchCommitment","ProofConfigHash","AcceptedID","StartHeight","EndHeight","L1BlockHash","Finalized","Evidence"],"authority":"Independently authenticate the record and L1 view."},
     "dependencySSZFields": ["taskID:Bytes32", "programID:Bytes32", "verifyingKeyID:Bytes32", "formatID:Bytes32"],
-    "preparedHandoff": "Match signer openings to the network-scoped role KeyIDs before durable collection. Require Sequencer then Validator for Auction and only Validator for a Validator build. After checking the installed cursor, both builders seal a displaced durable prefix locally before reading the next task. Reconcile the anchor even for a covered offline range. After rollback, traverse preceding tasks up to the pending parent. Single-Batch recovery stops at the first verified task and renews target custody before returning it. Seal before probing or repairing a task that spans the prefix. Preserve the existing selection until the source is checked. Retain custody of the sealed replacement. Sync the intent and originals. Compare the exact serialized intent online and read back the compression preference, all pins, the first full parent and the ordered replay fold before indexing or clearing the prefix. Compare Blob bytes online and verify ordered KZG hashes on writable restart. Keep the original task, PreparedAt and compression preference on reuse or repair. A failed freeze or repair readback blocks collection until writable reopen.",
+    "preparedHandoff": "Reject offline collection and proof input export on a persisted safety halt before accessing the archive. Match signer openings to the network-scoped role KeyIDs before durable collection. Require Sequencer then Validator for Auction and only Validator for a Validator build. After checking the installed cursor, both builders seal a displaced durable prefix locally before reading the next task. Reconcile the anchor even for a covered offline range. After rollback, traverse preceding tasks up to the pending parent. Single-Batch recovery stops at the first verified task and renews target custody before returning it. Seal before probing or repairing a task that spans the prefix. Preserve the existing selection until the source is checked. Retain custody of the sealed replacement. Sync the intent and originals. Compare the exact serialized intent online and read back the compression preference, all pins, the first full parent, its private Published opening and the ordered replay fold before indexing or clearing the prefix. Compare Blob bytes online and verify ordered KZG hashes on writable restart. Keep the original task, PreparedAt and compression preference on reuse or repair. A failed freeze or repair readback blocks collection until writable reopen.",
+    "publishedOpening": {"method": "GET /prover/batches/{id}/published-opening", "mediaType": "application/json", "fields": ["ParentPublishedAnchorRoot", "Proof"], "scope": "private authenticated Prepared read, once per Batch, retained independently of per-height signatures", "inputOrder": "PublishedOpenings[i] corresponds to Prepared[i]"},
     "preparedInput": {"kinds": {"replay": 1, "signature": 2, "signerKeys": 3}, "id": "keccak256(uint8(kind) || SSZ(object))", "pin": ["batchID", "height", "kind"], "binding": "Replay height and canonical inputs from recovered Batch, sidecar RecordHash, role signature count and KeyReveal witness count from the replay obligations, signer KeyIDs in role order"},
     "taskStates": ["reserved", "waitingForInputs", "prepared", "running", "verified", "failed", "cancelled"],
     "statementEncoding": "K(K(UTF8(domain)) || SSZ(fields)). All fields are required and nonzero. Bare hash fields are Bytes32. K is Keccak256. Bind to the complete Inputs and approved ordered dependencies.",

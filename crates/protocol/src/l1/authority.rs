@@ -139,9 +139,26 @@ impl Authority {
         super::verify_observation(self, parent, history)?.context("non-advancing anchor")
     }
 
+    pub(super) fn execution_slot(&self, time: u64, beacon_slot: u64) -> Result<u64> {
+        let elapsed = time
+            .checked_sub(self.genesis_time)
+            .context("execution timestamp")?;
+        let slot = elapsed / self.duration;
+        ensure!(
+            elapsed.is_multiple_of(self.duration) && (self.first_slot..beacon_slot).contains(&slot),
+            "execution timestamp"
+        );
+        Ok(slot)
+    }
+
     /// Check the active fork when reopening an independently approved Anchor.
     /// Its full evidence and fee remain the responsibility of the approver.
     pub fn check_published_schedule(&self, published: &super::Anchor) -> Result<()> {
+        ensure!(
+            published.fork_version == self.fork,
+            "published fork version"
+        );
+        self.execution_slot(published.time, published.slot)?;
         self.schedule.fraction_at(published.time)?;
         Ok(())
     }

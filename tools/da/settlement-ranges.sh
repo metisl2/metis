@@ -74,6 +74,14 @@ if [[ ${2:-} == safe ]]; then
     --datadir "$work/recovered-from-beacon" > "$work/recovered-from-beacon.json"
   jq -e --slurpfile archive "$work/recovered.json" '. == $archive[0]' "$work/recovered-from-beacon.json" >/dev/null
 fi
+if [[ ${2:-} == safe || ${2:-} == snapshot ]]; then
+  METIS_SETTLED_ANCHORS="$PWD/$work" node tools/run-go-tests.mjs ./node TestSettledAnchorCarriers
+  for recovered in recovered recovered-from-beacon; do
+    if [[ ${2:-} == snapshot && $recovered == recovered-from-beacon ]]; then continue; fi
+    METIS_SETTLED_ANCHORS="$PWD/$work" METIS_RECOVERED_ANCHORS="$PWD/$work/$recovered" \
+      node tools/run-go-tests.mjs ./node TestSettledAnchorRecovery
+  done
+fi
 METIS_GENESIS_SOURCE_DIR="$PWD/$work/source" METIS_RECOVERED_SETTLEMENT="$PWD/$work" node tools/run-go-tests.mjs ./rpc TestRecoveredSettlementRPC
 bash tools/da/check-accepted.sh "$PWD/$work"
 if [[ ${2:-} == snapshot ]]; then

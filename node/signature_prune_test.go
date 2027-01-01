@@ -36,7 +36,7 @@ func TestFinalizedSignaturePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule)
+	m, _, err := da.BuildBatch([][]byte{raw}, n.image.Schedule, n.image.GenesisAnchorRoot(), n.SourceInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestSignaturePruneCrash(t *testing.T) {
 			}
 			raws = append(raws, raw)
 		}
-		m, _, err := da.BuildBatch(raws, n.image.Schedule)
+		m, _, err := da.BuildBatch(raws, n.image.Schedule, n.image.GenesisAnchorRoot(), n.SourceInput)
 		if err != nil {
 			return da.RecoveryCoverage{}, err
 		}
@@ -322,7 +322,7 @@ func checkPrunedKeyRevealPenalty(t *testing.T, n *Node, steps []requestStep, ref
 	for i := range steps {
 		records[i] = steps[i].Record
 	}
-	m, _, err := da.BuildBatch(records, n.image.Schedule)
+	m, _, err := da.BuildBatch(records, n.image.Schedule, n.image.GenesisAnchorRoot(), n.SourceInput)
 	if err != nil {
 		t.Fatal(err)
 	}

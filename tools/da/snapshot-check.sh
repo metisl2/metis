@@ -62,7 +62,7 @@ node tools/run-go-tests.mjs ./internal/replay TestSnapshotBatchReplayCursor \
 node tools/run-go-tests.mjs ./node -race TestFinalizedSnapshot \
   --require-subtest=finalized_unsigned_continuation \
   --require-subtest={accepted,unregistered_checkpoint,checkpoint_before_acceptance} \
-  --require-subtest={ledger,storage,code,ancestor} \
+  --require-subtest={ledger,missing_source,storage,code,ancestor} \
   --require-subtest=existing_{signer,genesis,operator.json,keystore,operator.password} \
   --require-subtest={execution,published,installed}
 node tools/run-go-tests.mjs ./node -race TestFinalizedSnapshotSignatureRange \
@@ -75,13 +75,46 @@ node tools/run-go-tests.mjs ./internal/noderun -race -timeout=20m TestFinalizedA
   --require-subtest=recheck_prepared_target_after_head_advances \
   --require-subtest=Gateway --require-subtest=ImportedSnapshotWithoutEarlierSidecars
 node tools/run-go-tests.mjs ./p2p TestSnapshotHeaderRange
-cp "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
+cp "$work/history/"*.history.json "$work/history/"*.ssz "$work/history/"*.rlp "$work/history/head.json" "$work/source/"*.json "$work/source/execution.l2state" "$run/"
 cp "$result" "$run/accepted.json"
 go run ./cmd/metis-node genesis inspect records --network "$work/source" > "$run/genesis_state.json"
 # Verify the actual State-proof inputs across the two frozen Batch domains.
 go run ./cmd/metis-da inputs export "$(jq -er .ID "$work/first.batch.json")" "$(jq -er .ID "$work/next.batch.json")" \
   --route "$work/route.json" --archive "$work/archive" --network "$work/source" --datadir "$run/archive" \
-  --transitions "$run/both.jsonl" > "$run/both.json"
+  --transitions "$run/both.jsonl" --blobs "$run/both.blobs" > "$run/both.json"
+# Keep the real Blobs and Manifest commitments intact while varying the private witness.
+verify_da(){
+  cargo run --quiet --locked -p metis-da-blob --bin verify-da -- "$1" "$run/both.blobs"
+}
+verify_da "$run/both.json" > "$run/verified.json"
+reject_da(){
+  local change=$1 reason=$2 batch=${3:-}
+  jq "$change" "$run/both.json" > "$run/altered.json"
+  if verify_da "$run/altered.json" 2>"$run/rejected.txt"; then
+    echo "verify-da accepted $change" >&2
+    exit 1
+  fi
+  if ! rg -q "$reason" "$run/rejected.txt" ||
+     { [[ -n "$batch" ]] && ! rg -Fqx "Error: DA verification failed for $batch" "$run/rejected.txt"; }; then
+    echo "Unexpected rejection for $change, wanted $reason ${batch:+in $batch}" >&2
+    cat "$run/rejected.txt" >&2
+    exit 1
+  fi
+}
+first=$(jq -er '.Prepared[0].ID' "$run/both.json")
+second=$(jq -er '.Prepared[1].ID' "$run/both.json")
+range_error='unexpected range, endpoint, version or commitment'
+reject_da 'del(.PublishedOpenings)' 'missing field `PublishedOpenings`'
+reject_da '.PublishedOpenings |= .[:1]' "$range_error"
+reject_da '.PublishedOpenings += [.PublishedOpenings[1]]' "$range_error"
+reject_da '.PublishedOpenings[1] = .PublishedOpenings[0]' 'invalid Published proof' "$second"
+# With A at entry, H1 appears to inherit. Preflight reads the Anchor's
+# execution number as H2's length. It either exceeds the remaining bytes
+# or leaves a zero tag. Changing only the proof reaches the first SMT check.
+reject_da '.PublishedOpenings |= reverse' '^[[:space:]]*(unknown compact tag|invalid record extent)$' "$first"
+reject_da '.PublishedOpenings[0].Proof = .PublishedOpenings[1].Proof' 'invalid Published proof' "$first"
+reject_da '.Prepared[1].Parent.ConsensusRoot = .Parent.ConsensusRoot' 'Batch endpoint differs from replay' "$first"
+reject_da '.Post.BlockID = .Parent.BlockID' 'Batch endpoint differs from replay' "$second"
 bash tools/nextest.sh run --locked -p metis-execution-stf --test normal --run-ignored=only --no-tests=fail -- --exact exported_snapshot_batches
 export METIS_MIXED_HISTORY="$run"
 bash tools/nextest.sh run --locked -p metis-protocol --test consensus --run-ignored=only --no-tests=fail -- --exact finalized_snapshot_interval

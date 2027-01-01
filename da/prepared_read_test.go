@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/memorydb"
 
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -49,7 +50,7 @@ func TestIndependentPreparedReads(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	freeze := func(from, to uint64) Prepared {
-		p, err := a.Collect(t.Context(), heads[from-1], SettlementTarget{}, v1Schedule, CollectionPolicy{Through: to, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
+		p, err := a.Collect(t.Context(), heads[from-1], SettlementTarget{}, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: to, MaxWait: time.Minute}, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,7 +165,7 @@ func BenchmarkPreparedInputReads(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		p, err := a.Collect(b.Context(), r.BuildContext().Parent, SettlementTarget{}, v1Schedule, CollectionPolicy{Through: h + 9, MaxWait: time.Minute}, load)
+		p, err := a.Collect(b.Context(), r.BuildContext().Parent, SettlementTarget{}, v1Schedule, CollectionPolicy{Opening: testda.PublishedOpening, Through: h + 9, MaxWait: time.Minute}, load)
 		if err != nil || p.Manifest.EndHeight != h+9 {
 			b.Fatal("prepare batch", h, err)
 		}

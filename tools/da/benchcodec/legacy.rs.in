@@ -1,0 +1,28 @@
+use metis_da_blob::decode_segment;
+
+fn load_opening(_: B256) {}
+
+fn visit(
+    stream: &[u8],
+    _: &(),
+    push: impl FnMut(ReplayInputs) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    visit_proven_stream(stream, MAX_BATCH_BYTES, push)?;
+    Ok(())
+}
+
+fn bind(
+    p: &Prepared,
+    schedule: ReplaySchedule<'_>,
+    blobs: &[[u8; BLOB_BYTES]],
+    _: &(),
+) -> anyhow::Result<()> {
+    p.manifest.bind_replay_with(
+        schedule,
+        p.id,
+        (&p.blob_versioned_hashes, blobs),
+        MAX_BATCH_BYTES,
+        |_| Ok(()),
+    )?;
+    Ok(())
+}

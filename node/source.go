@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -213,6 +214,9 @@ func (n *workingState) observation(root common.Hash) (l1source.Anchor, error) {
 		return a, nil
 	}
 	witness, err := n.sourceHistory(root)
+	if errors.Is(err, storage.ErrMissingRow) {
+		return l1source.Anchor{}, fmt.Errorf("missing native UPDATE History for plan %s: %w", root, err)
+	}
 	if err != nil {
 		return l1source.Anchor{}, err
 	}

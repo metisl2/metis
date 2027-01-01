@@ -31,6 +31,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/metisl2/metis/da"
+	"github.com/metisl2/metis/genesis"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
@@ -339,13 +340,19 @@ func runMaximumRange(artifactRoot string, work *os.Root) {
 	}
 	first, err := protocol.DecodeRecord(read(1))
 	get(err)
+	image, err := genesis.BuildApproved(filepath.Join(work.Name(), "history"), artifactRoot)
+	get(err)
+	published := image.GenesisAnchorRoot()
 	parent := first.BuildContext().Parent
+	if parent.BlockID != image.Commitments.GenesisBlockID {
+		panic("different benchmark genesis")
+	}
 	d := newDeployment(artifactRoot, first.Header.NetworkInstanceID, anchor{parent.BlockID, parent.ConsensusRoot, parent.ExecutionHash, parent.ExecutionRoot})
 	e := rangeEvidence{Registration: d.registration}
 	var manifests da.SettledManifests
 	var gas, blobGas uint64
 	for height := 1; height <= da.MaxSettlementBatches; height++ {
-		m, blobs, err := da.BuildBatch([][]byte{read(height)}, d.plan)
+		m, blobs, err := da.BuildBatch([][]byte{read(height)}, d.plan, published, nil)
 		get(err)
 		if len(blobs) != 1 {
 			panic("expected one Blob per signed record")

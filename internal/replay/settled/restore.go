@@ -118,7 +118,19 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	bad := func(height uint64, blobIndex *int, cause error) *Gap {
 		return &Gap{height, batch.BatchID, blobIndex, cause}
 	}
-	records, keys, err := da.RecoverLocatedBatch(m, batch.BlobVersionedHashes, image.Schedule, func(i int) (da.MatchedBlob, error) {
+	parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
+	if err != nil {
+		return bad(m.StartHeight, nil, err)
+	}
+	if parent != m.ParentBlockID {
+		return bad(m.StartHeight, nil, &Conflict{Height: m.StartHeight - 1, InstalledBlockID: parent,
+			PublishedBlockID: m.ParentBlockID, Reason: "accepted publication differs from the installed parent"})
+	}
+	publication, err := n.History().InstalledPublication(m.StartHeight - 1)
+	if err != nil || publication == nil || publication.Head.BlockID != parent {
+		return bad(m.StartHeight, nil, errors.Join(err, errors.New("missing installed parent publication")))
+	}
+	records, keys, err := da.RecoverLocatedBatch(m, batch.BlobVersionedHashes, image.Schedule, publication.AnchorRoot, func(i int) (da.MatchedBlob, error) {
 		if err := ctx.Err(); err != nil {
 			return da.MatchedBlob{}, err
 		}
@@ -130,13 +142,8 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 		}
 		return bad(m.StartHeight, nil, err)
 	}
-	parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
-	if err != nil {
-		return bad(m.StartHeight, nil, err)
-	}
-	if parent != m.ParentBlockID {
-		return bad(m.StartHeight, nil, &Conflict{Height: m.StartHeight - 1, InstalledBlockID: parent,
-			PublishedBlockID: m.ParentBlockID, Reason: "accepted publication differs from the installed parent"})
+	if h, err := da.CheckUpdates(image, *publication, records); err != nil {
+		return bad(h, nil, err)
 	}
 	for id, key := range keys {
 		if err := n.History().RetainPublicKey(protocol.KeyRecord{Algorithm: key.Algorithm, KeyID: id}, key.PublicKey); err != nil {
@@ -145,7 +152,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 	}
 	for i := range records {
 		h := m.StartHeight + uint64(i)
-		if err := Apply(ctx, n, history, h, &records[i]); err != nil {
+		if err := Apply(ctx, n, history, h, &records[i].ReplayRecord); err != nil {
 			return bad(h, nil, err)
 		}
 	}

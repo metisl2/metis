@@ -9,6 +9,43 @@ type Result<T> = std::result::Result<T, &'static str>;
 const MAX_LEAVES: usize = 4096;
 const MAX_OPENED_VALUE_BYTES: usize = 2 + 4 + crate::MAX_PUBLIC_KEY_BYTES;
 
+/// Authenticate one existing Published L1Anchor leaf using the native
+/// SiblingProof bitmap. The first helper is adjacent to the leaf.
+pub fn verify_published(
+    network: NetworkInstanceID,
+    parent: Root,
+    published: Root,
+    proof: &[u8],
+) -> Result<()> {
+    use crate::{
+        namespace::L1_ANCHOR,
+        smt::{bit, node},
+        state_path,
+    };
+    let path = state_path(network, L1_ANCHOR, &[]);
+    let (bits, hashes) = proof
+        .split_at_checked(DEPTH / 8)
+        .ok_or("truncated Published proof")?;
+    let mut helpers = Helpers {
+        bits,
+        hashes,
+        index: 0,
+    };
+    let mut current = leaf_hash(path, L1_ANCHOR, published);
+    for (i, default) in empty_nodes(network).into_iter().take(DEPTH).enumerate() {
+        let sibling = helpers.next(default)?;
+        current = if bit(&path, DEPTH - 1 - i) {
+            node(&sibling, &current)
+        } else {
+            node(&current, &sibling)
+        };
+    }
+    if current != parent || !helpers.hashes.is_empty() {
+        return Err("invalid Published proof");
+    }
+    Ok(())
+}
+
 pub struct Frontier<'a> {
     leaves: Vec<Leaf>,
     preimages: Vec<std::borrow::Cow<'a, [u8]>>,

@@ -14,13 +14,15 @@ for label, root, data, benchmark in [
     ("SSZ with reuse", candidate, "old", "SSZControl"),
     ("compact", candidate, "new", "IndexedRecovery"),
 ]:
+    adapter = "current" if (root / "genesis/published.go").exists() else "legacy"
     files = ["measurement_test.go"]
     if benchmark == "SSZControl":
         files.append("ssz_control_test.go")
     with tempfile.TemporaryDirectory() as directory:
         overlay = Path(directory) / "overlay.json"
         overlay.write_text(json.dumps({
-            "Replace": {f"da/{name}": str(here / (name + ".in")) for name in files}
+            "Replace": {f"da/{name}": str(here / (name + ".in")) for name in files} |
+                       {"da/measurement_adapter_test.go": str(here / (adapter + ".go.in"))}
         }))
         print(label, flush=True)
         subprocess.run([

@@ -443,15 +443,8 @@ fn anchor_at(auth: &Authority, e: &Value, f: &Value) -> Result<Anchor> {
     let el = execution(&e["header"])?;
     ensure!(el.hash == executed, "execution block hash");
     let time = el.time;
-    let elapsed = time
-        .checked_sub(auth.genesis_time)
-        .context("execution timestamp")?;
-    let el_slot = elapsed / auth.duration;
     ensure!(
-        elapsed.is_multiple_of(auth.duration)
-            && el_slot >= auth.first_slot
-            && el_slot < slot
-            && el.slot == el_slot,
+        auth.execution_slot(time, slot)? == el.slot,
         "execution timestamp"
     );
     let blob_fee = blob_base_fee(auth.schedule.fraction_at(time)?, el.excess_blob_gas)?;
@@ -572,6 +565,28 @@ fn verify_observation(
     Ok((child.number > parent.number).then_some(child))
 }
 
+#[derive(ssz_derive::Decode, tree_hash_derive::TreeHash)]
+struct Origin {
+    number: u64,
+    time: u64,
+    execution: Root,
+    state: Root,
+    genesis: Root,
+    authentication_version: Root,
+}
+
+/// The nested SSZ value committed by PublicationPlan. Decoding a preimage
+/// establishes its content, while History authenticates the underlying facts.
+#[derive(ssz_derive::Decode, tree_hash_derive::TreeHash)]
+pub struct AnchorValue {
+    origin: Origin,
+    finalized: Root,
+    slot: u64,
+    base_fee: Root,
+    blob_fee: Root,
+    fork_version: [u8; 4],
+}
+
 impl Anchor {
     /// SSZ root of the native source record (namespace 9).
     pub fn value_root(&self, authority: &Value, authentication_version: Root) -> Result<Root> {
@@ -580,22 +595,23 @@ impl Anchor {
 
     /// Compute the same SSZ root using the already validated Ethereum Genesis hash.
     pub fn root_for_genesis(&self, genesis: B256, authentication_version: Root) -> Root {
-        let projection = container(&[
-            word(self.number),
-            word(self.time),
-            self.execution,
-            self.state,
-            genesis.0,
-            authentication_version,
-        ]);
-        container(&[
-            projection,
-            self.finalized,
-            word(self.slot),
-            self.base_fee.to_le_bytes(),
-            self.blob_fee.to_le_bytes(),
-            chunks(&self.fork_version),
-        ])
+        use tree_hash::TreeHash;
+        let value = AnchorValue {
+            origin: Origin {
+                number: self.number,
+                time: self.time,
+                execution: self.execution,
+                state: self.state,
+                genesis: genesis.0,
+                authentication_version,
+            },
+            finalized: self.finalized,
+            slot: self.slot,
+            base_fee: self.base_fee.to_le_bytes(),
+            blob_fee: self.blob_fee.to_le_bytes(),
+            fork_version: self.fork_version,
+        };
+        value.tree_hash_root().0
     }
 }
 

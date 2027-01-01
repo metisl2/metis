@@ -46,11 +46,11 @@ func TestProvenReplayStream(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replay, err := DecodeProvenReplay(stream, v1Schedule)
+	replay, err := DecodeProvenReplay(stream, v1Schedule, genesisPublished)
 	if err != nil || len(replay) != vector.RecordCount {
 		t.Fatalf("unsigned stream decode: %v", err)
 	}
-	if err := m.VerifyReplayCommitments(replay, v1Schedule); err != nil {
+	if err := m.VerifyReplayCommitments(canonicalRecords(replay), v1Schedule); err != nil {
 		t.Fatal(err)
 	}
 	expanded := 8
@@ -67,12 +67,12 @@ func TestProvenReplayStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeProvenReplay(stream, changed); !errors.Is(err, errMixedReplayVersions) {
+	if _, err := DecodeProvenReplay(stream, changed, genesisPublished); !errors.Is(err, errMixedReplayVersions) {
 		t.Fatalf("expected a mixed-version Batch at the V2 boundary, got %v", err)
 	}
 	wrong := m
 	wrong.AuthListCommitment[0] ^= 1
-	if err := wrong.VerifyReplayCommitments(replay, v1Schedule); err == nil {
+	if err := wrong.VerifyReplayCommitments(canonicalRecords(replay), v1Schedule); err == nil {
 		t.Fatal("accepted an unrelated obligation list")
 	}
 	extended := append(bytes.Clone(stream), 1)
@@ -86,7 +86,7 @@ func TestProvenReplayStream(t *testing.T) {
 		nil, make([]byte, 4), stream[:len(stream)-1], extended, framedProof,
 		append(bytes.Clone(stream), 0), overBudget,
 	} {
-		if _, err := DecodeProvenReplay(malformed, v1Schedule); err == nil {
+		if _, err := DecodeProvenReplay(malformed, v1Schedule, genesisPublished); err == nil {
 			t.Fatal("accepted malformed unsigned stream of length", len(malformed))
 		}
 	}
@@ -98,7 +98,7 @@ func TestCurrentReplayRange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := DecodeProvenReplay(prior, v1Schedule); err == nil {
+	if _, err := DecodeProvenReplay(prior, v1Schedule, genesisPublished); err == nil {
 		t.Fatal("accepted prior candidate layout")
 	}
 	records, heads := mixedRecords(t)
@@ -122,7 +122,7 @@ func TestCurrentReplayRange(t *testing.T) {
 		raw := appendCompact(nil, &replay, previous)
 		previous = protocol.CommitResult(replay.Header.Kind)
 		expanded += segmentRecordExtentBytes + replay.SizeSSZ()
-		if err = encoder.append(raw, true); err != nil {
+		if err = encoder.append(raw, nil, true); err != nil {
 			t.Fatal(err)
 		}
 	}

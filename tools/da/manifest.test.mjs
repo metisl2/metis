@@ -14,14 +14,19 @@ for (const name of [
   "merkle-group",
   "manifest-abi",
   "compact",
+  "anchor",
   "settlement-ranges",
   "state-shards",
   "statements",
 ]) {
   test(`generator reproduces ${name}.json byte for byte`, () => {
     const cwd = new URL("../../spec/testvectors/", import.meta.url);
-    const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], { cwd });
-    assert.deepEqual(generated, readFileSync(new URL(`da/${name}.json`, cwd)));
+    const expected = readFileSync(new URL(`da/${name}.json`, cwd));
+    const generated = execFileSync(process.execPath, [`scripts/${name}.mjs`], {
+      cwd,
+      maxBuffer: expected.length,
+    });
+    assert.deepEqual(generated, expected);
   });
 }
 
@@ -50,9 +55,17 @@ for (const [name, archive] of [
       index.Children.map((c) => c.Kind),
       [...accepted.batches.flatMap(() => [4, 5, 3]), 6],
     );
+    const inputs = JSON.parse(file("inputs.json"));
+    const openings = JSON.parse(readFileSync(new URL("da/published-openings.json", root)));
+    assert.equal(inputs.PublishedOpenings.length, index.Batches.length);
     const blobs = file("blobs");
     let pos = 0;
-    for (const batch of index.Batches) {
+    for (const [indexInRange, batch] of index.Batches.entries()) {
+      const prepared = inputs.Prepared[indexInRange];
+      assert.equal(prepared.ID, batch.ID);
+      const opening = inputs.PublishedOpenings[indexInRange];
+      assert.deepEqual(opening, openings[prepared.Parent.ConsensusRoot]);
+      let published = opening.ParentPublishedAnchorRoot;
       const m = decodeManifest(batch.Manifest);
       assert.equal(batchID(batch.Manifest), batch.ID);
       assert.equal(batch.L, Number(m.encodedLength));
@@ -87,9 +100,19 @@ for (const [name, archive] of [
         assert.equal(body.length, plain);
         q += body.length;
         let cursor = 0;
+        let previous = 0;
         for (let i = 0; i < n; i++) {
-          cursor += 4 + body.readUInt32LE(cursor);
-          r += 4 + batch.Steps[step++].SSZBytes;
+          const length = body.readUInt32LE(cursor);
+          cursor += 4;
+          // First-parent fields and the execution root precede ValidatorKeyID and two times.
+          const offset = cursor + 1 + (i === 0 ? 152 : 0) + (previous <= 1 ? 32 : 0) + 32 + 16;
+          assert.ok(offset + 32 <= cursor + length);
+          const plan = "0x" + body.toString("hex", offset, offset + 32);
+          const anchorBytes = plan === published ? 0 : 252;
+          previous = body[cursor] & 3;
+          if (previous === 1) published = plan;
+          cursor += length + anchorBytes;
+          r += 4 + batch.Steps[step++].SSZBytes + anchorBytes;
         }
         assert.equal(cursor, body.length);
       }

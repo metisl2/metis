@@ -28,5 +28,7 @@ node tools/genesis/register-checkpoint.mjs "$work" consume-accepted "$accepted"
 jq -e .checkpoint "$work/window/accepted-$accepted.json" > "$work/window/settlement-first.json"
 node tools/da/accepted-evidence.mjs "$work" first indexed
 bash tools/da/replay-finalized.sh "$work" indexed "$work/da-recovered" > "$work/da-recovered.json"
-jq -e --slurpfile head "$work/head.json" --arg id "$accepted" '.CommonHead==$head[0] and .TargetAcceptedID==$id and .Gap==null' "$work/da-recovered.json"
+jq -e --slurpfile head "$work/head.json" --arg id "$accepted" '.CommonHead==$head[0] and .TargetAcceptedID==$id and .VerifiedThrough==5 and .Gap==null' "$work/da-recovered.json"
+METIS_SETTLED_ANCHORS="$PWD/$work" METIS_RECOVERED_ANCHORS="$PWD/$work/da-recovered" \
+  node tools/run-go-tests.mjs ./node TestSettledAnchorCarriers TestSettledAnchorRecovery
 echo 'V8-B passed'

@@ -107,7 +107,7 @@ func TestHistoryFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, _, err := da.BuildBatch([][]byte{raw}, source.image.Schedule)
+	m, _, err := da.BuildBatch([][]byte{raw}, source.image.Schedule, source.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

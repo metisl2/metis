@@ -83,7 +83,7 @@ func TestScheduledRevealRecovery(t *testing.T) {
 		t.Fatal("expected one accepted and one rejected creation")
 	}
 	raw := f.steps[1].Record
-	m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule)
+	m, blobs, err := da.BuildBatch([][]byte{raw}, img.Schedule, img.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,27 +93,27 @@ func TestScheduledRevealRecovery(t *testing.T) {
 	}
 	defer func() { _ = a.Close() }()
 	prepared, err := a.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule,
-		da.CollectionPolicy{Through: parent.H + 1, MaxWait: time.Minute},
+		da.CollectionPolicy{Opening: f.n.History().PublishedOpening, Anchor: f.n.History().PublicationAnchor, Through: parent.H + 1, MaxWait: time.Minute},
 		func(_ context.Context, h uint64) ([]byte, error) { return f.n.Records().InstalledRecord(h) })
 	if err != nil || prepared.Manifest != m {
 		t.Fatal("collector and batch builder disagree", err)
 	}
-	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, img.Schedule)
+	records, keys, err := da.RecoverBatchWithKeys(m, blobs, nil, img.Schedule, img.GenesisAnchorRoot())
 	if err != nil || len(records) != 1 || records[0].BuildContext().ProtocolVersion != 2 || len(keys) != 1 {
 		t.Fatal("wrong V2 dictionary", err)
 	}
-	input := EvidenceHeight{Record: records[0], Keys: keys}
-	if err := f.replica.checkRangeKeys(&EvidenceHeight{Record: records[0]}, nil); err != nil {
+	input := EvidenceHeight{Record: records[0].ReplayRecord, Keys: keys}
+	if err := f.replica.checkRangeKeys(&EvidenceHeight{Record: records[0].ReplayRecord}, nil); err != nil {
 		t.Fatal(err)
 	}
 
 	// Keep the same signing rules, activation and version, but retire new bindings.
 	retired := *img
 	retired.Schedule = schedule(protocol.NoNewBindings())
-	if _, _, err := da.BuildBatch([][]byte{raw}, retired.Schedule); err == nil {
+	if _, _, err := da.BuildBatch([][]byte{raw}, retired.Schedule, img.GenesisAnchorRoot(), nil); err == nil {
 		t.Fatal("built a batch with a retired enrollment algorithm")
 	}
-	if _, _, err := da.RecoverBatchWithKeys(m, blobs, nil, retired.Schedule); err == nil {
+	if _, _, err := da.RecoverBatchWithKeys(m, blobs, nil, retired.Schedule, img.GenesisAnchorRoot()); err == nil {
 		t.Fatal("recovered a batch with a retired enrollment algorithm")
 	}
 	dst := installed(t, t.TempDir(), &retired)
@@ -261,7 +261,7 @@ func TestSignatureRangeAtomicRecovery(t *testing.T) {
 			}
 			signed = append(signed, raw)
 		}
-		m, _, err := da.BuildBatch(signed, img.Schedule)
+		m, _, err := da.BuildBatch(signed, img.Schedule, img.GenesisAnchorRoot(), native.SourceInput)
 		if err != nil {
 			t.Fatal(err)
 		}

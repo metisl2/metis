@@ -17,6 +17,7 @@ import (
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/internal/testarchive"
+	"github.com/metisl2/metis/internal/testda"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	"github.com/metisl2/metis/protocol"
 	"github.com/metisl2/metis/prover"
@@ -124,7 +125,7 @@ func checkCapacityHistory(t *testing.T, dir string, prepared []da.Prepared, ids 
 				t.Fatal(i, j, err)
 			}
 		}
-		replayed, err := da.RecoverIndexedBatch(batch.Manifest, blobs, batch.BlobVersionedHashes, schedule)
+		replayed, err := da.RecoverIndexedBatch(batch.Manifest, blobs, batch.BlobVersionedHashes, schedule, testda.GenesisPublished(t, filepath.Join(dir, "source")))
 		if err != nil {
 			t.Fatal(i, err)
 		}

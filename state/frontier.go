@@ -164,7 +164,7 @@ func (r *frontierReader) walk(leaves []OpenedLeaf, level int) (*node, error) {
 // OpenTyped opens the typed leaf (namespace, key), present or not, against the
 // tree's root and nothing else.
 func (t *Tree) OpenTyped(namespace uint16, key []byte) Frontier {
-	return t.frontier(accessSet{hash(keyDomain, t.network[:], le16(namespace), key): {}})
+	return t.frontier(accessSet{TypedPath(t.network, namespace, key): {}})
 }
 
 // TypedLeaf is the leaf hash PutTypedValue installs at path.
@@ -187,7 +187,7 @@ func (s BidState) SnapshotProof(next *BidState, typed ...TypedKey) (Frontier, er
 		return Frontier{}, err
 	}
 	for _, k := range typed {
-		s.Tree.access[hash(keyDomain, s.Tree.network[:], le16(k.Namespace), k.Key)] = struct{}{}
+		s.Tree.access[TypedPath(s.Tree.network, k.Namespace, k.Key)] = struct{}{}
 	}
 
 	if next != nil {

@@ -2241,6 +2241,8 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tar",
  "tree_hash",
 ]
 

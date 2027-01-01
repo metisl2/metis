@@ -707,11 +707,11 @@ func TestScheduledHubBacklog(t *testing.T) {
 		}
 		vector.Prefixes = append(vector.Prefixes, prefix)
 		vector.Batches = append(vector.Batches, batch)
-		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Through: 5, MaxWait: time.Minute}, load)
+		p, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Opening: f.n.History().PublishedOpening, Anchor: f.n.History().PublicationAnchor, Through: 5, MaxWait: time.Minute}, load)
 		if err != nil || p.Manifest.EndHeight != end || p.Manifest.CheckReplayCommitments(batch) != nil || len(p.BlobVersionedHashes) != 1 {
 			t.Fatal("scheduled DA", end, err)
 		}
-		again, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Through: 5, MaxWait: time.Minute, Compress: true}, load)
+		again, err := store.Collect(t.Context(), parent, da.SettlementTarget{}, img.Schedule, da.CollectionPolicy{Opening: f.n.History().PublishedOpening, Anchor: f.n.History().PublicationAnchor, Through: 5, MaxWait: time.Minute, Compress: true}, load)
 		if err != nil || !reflect.DeepEqual(p, again) {
 			t.Fatal("scheduled reuse", err)
 		}
@@ -1172,11 +1172,11 @@ func TestOperatorRotation(t *testing.T) {
 	}
 
 	schedule := f.n.image.Schedule
-	manifest, blobs, err := da.BuildBatch([][]byte{block.Record}, schedule)
+	manifest, blobs, err := da.BuildBatch([][]byte{block.Record}, schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := da.RecoverBatch(manifest, blobs, schedule)
+	restored, err := da.RecoverBatch(manifest, blobs, schedule, f.n.image.GenesisAnchorRoot())
 	if err != nil || len(restored) != 1 || !sameReplayBytes(restored[0], block.Record) {
 		t.Fatal("DA failed to recover the block containing the exact reveal bytes", err)
 	}
@@ -2475,11 +2475,11 @@ func TestInvalidKeyReveal(t *testing.T) {
 		}
 	}
 
-	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, f.n.image.Schedule)
+	manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, f.n.image.Schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	restored, err := da.RecoverBatch(manifest, blobs, f.n.image.Schedule)
+	restored, err := da.RecoverBatch(manifest, blobs, f.n.image.Schedule, f.n.image.GenesisAnchorRoot())
 	if err != nil || len(restored) != 1 || !sameReplayBytes(restored[0], step.Record) {
 		t.Fatal("Proven Replay lost committed penalty evidence", err)
 	}
@@ -2592,11 +2592,11 @@ func checkCommitmentOnlyKeyReplay(t *testing.T, f *requestHistory, detached []re
 		}
 	}
 	for i, step := range f.steps {
-		manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule)
+		manifest, blobs, err := da.BuildBatch([][]byte{step.Record}, schedule, f.n.image.GenesisAnchorRoot(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		inputs, err := da.RecoverBatch(manifest, blobs, schedule)
+		inputs, err := da.RecoverBatch(manifest, blobs, schedule, f.n.image.GenesisAnchorRoot())
 		if err != nil || len(inputs) != 1 {
 			t.Fatalf("open commitment-only DA carrier: %v", err)
 		}
@@ -2982,18 +2982,18 @@ func TestBusinessRejectedKeyAvailability(t *testing.T) {
 		t.Fatal("native history lost a business-rejected key", err)
 	}
 	schedule := f.n.image.Schedule
-	m, blobs, err := da.BuildBatch([][]byte{f.steps[0].Record, f.steps[1].Record}, schedule)
+	m, blobs, err := da.BuildBatch([][]byte{f.steps[0].Record, f.steps[1].Record}, schedule, f.n.image.GenesisAnchorRoot(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	records, dict, err := da.RecoverBatchWithKeys(m, blobs, nil, schedule)
+	records, dict, err := da.RecoverBatchWithKeys(m, blobs, nil, schedule, f.n.image.GenesisAnchorRoot())
 	if err != nil || len(dict) != sequence || !bytes.Equal(dict[ref.KeyID].PublicKey, pub) {
 		t.Fatal("Genesis DA recovery lost the only opening", err)
 	}
 	dst := installed(t, t.TempDir(), f.n.image)
 	defer func() { _ = dst.Close() }()
 	for _, r := range records {
-		if err := dst.ApplyAcceptedReplay(t.Context(), &r); err != nil {
+		if err := dst.ApplyAcceptedReplay(t.Context(), &r.ReplayRecord); err != nil {
 			t.Fatal(err)
 		}
 	}
