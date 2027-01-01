@@ -559,6 +559,76 @@ func checkPriceConflicts(t *testing.T, n *Node) {
 	checkRejected("independent commit", commitMismatch)
 }
 
+// H1 publishes a new L1 anchor. H2 inherits E1 but has a different price.
+// Only H1 has been archived when the installation stops.
+func TestInterruptedRangeDAPrice(t *testing.T) {
+	t.Parallel()
+	src := replayedSource(t, 2)
+	verifier, proof, load := installedTestRange(t, src, 1, 2)
+	fees := captureFeeHistory(t, src, src.GetHeaderByNumber(1))
+	want, err := metisrpc.ReadReceipt(src.ExecutionChain(), fees.receipts[0].tx)
+	if err != nil || want == nil || want.DAGasPrice != 875_001 || want.DAFee == nil || want.DAFee.ToInt().Cmp(big.NewInt(152_250_174)) != 0 {
+		t.Fatal("unexpected H1 receipt", want, err)
+	}
+	key := archivedDAPriceKey(fees.hash)
+	for _, tc := range []struct {
+		name           string
+		value          []byte
+		interruptAgain bool
+	}{
+		{"missing", nil, false},
+		{"short", []byte{1}, false},
+		{"long", make([]byte, 9), false},
+		{"wrong price", binary.BigEndian.AppendUint64(nil, 35_499), false},
+		{"interrupted repair", binary.BigEndian.AppendUint64(nil, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			n := installed(t, dir, src.image)
+			defer func() {
+				if n != nil {
+					_ = n.Close()
+				}
+			}()
+			interruptAfterRangeStep(t, n, func() error {
+				return n.InstallSignatureRange(t.Context(), verifier, &proof, load)
+			})
+			fees.assertIndexes(t, n.cl)
+			if tc.value == nil {
+				if err := n.cl.Delete(key); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := n.cl.Put(key, tc.value); err != nil {
+				t.Fatal(err)
+			}
+			if tc.interruptAgain {
+				// H2 is now durable, but H1's repair must wait for CommonHead.
+				interruptAfterRangeStep(t, n, func() error { return n.restoreEvidenceRange(t.Context()) })
+				if got, err := n.cl.Get(key); err != nil || !bytes.Equal(got, tc.value) {
+					t.Fatalf("price changed before range publication: %x, %v", got, err)
+				}
+			}
+			if err := n.Close(); err != nil {
+				t.Fatal(err)
+			}
+			n, err := OpenNode(dir, src.image)
+			if err != nil || n.Head() != src.Head() {
+				t.Fatal("range recovery", err)
+			}
+			server, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Stop()
+			client := gethrpc.DialInProc(server)
+			defer client.Close()
+			assertSingleTxReceipts(t, client, want, "first restart")
+			// Missing and malformed rows would also pass the RPC checks by fallback.
+			fees.assertBlock(t, n)
+		})
+	}
+}
+
 // A zero ceiling makes the actual fee zero even with positive L1 input fees.
 func TestZeroDAPriceReceipts(t *testing.T) {
 	dir := archivedSourceDirectory(t)
@@ -598,18 +668,29 @@ func TestZeroDAPriceReceipts(t *testing.T) {
 	client := gethrpc.DialInProc(server)
 	defer client.Close()
 	hash := f.n.ExecutionChain().GetBlock(head.ExecutionHash, head.E).Transactions()[0].Hash()
+	// A numeric zero value would also pass if the RPC omitted daGasPrice.
+	type receipt struct {
+		DAGasUsed         hexutil.Uint64 `json:"daGasUsed"`
+		DAGasPrice        string         `json:"daGasPrice"`
+		DAFee             string         `json:"daFee"`
+		GasUsed           hexutil.Uint64 `json:"gasUsed"`
+		EffectiveGasPrice *hexutil.Big   `json:"effectiveGasPrice"`
+		TotalNetworkFee   *hexutil.Big   `json:"totalNetworkFee"`
+	}
 	check := func() {
 		t.Helper()
-		var single *metisrpc.FeeReceipt
-		var block []*metisrpc.FeeReceipt
+		var single *receipt
+		var block []*receipt
 		if err := client.CallContext(t.Context(), &single, "eth_getTransactionReceipt", hash); err != nil {
 			t.Fatal(err)
 		}
 		if err := client.CallContext(t.Context(), &block, "eth_getBlockReceipts", head.ExecutionHash); err != nil || len(block) != 1 {
 			t.Fatal("zero price block", err)
 		}
-		for _, r := range []*metisrpc.FeeReceipt{single, block[0]} {
-			if r == nil || r.DAGasUsed != 174 || r.DAGasPrice != 0 || r.DAFee == nil || r.DAFee.ToInt().Sign() != 0 || r.TotalNetworkFee.ToInt().Cmp(new(big.Int).Mul(r.EffectiveGasPrice.ToInt(), new(big.Int).SetUint64(uint64(r.GasUsed)))) != 0 {
+		for _, r := range []*receipt{single, block[0]} {
+			if r == nil || r.DAGasUsed != 174 || r.DAGasPrice != "0x0" || r.DAFee != "0x0" ||
+				r.EffectiveGasPrice == nil || r.TotalNetworkFee == nil ||
+				r.TotalNetworkFee.ToInt().Cmp(new(big.Int).Mul(r.EffectiveGasPrice.ToInt(), new(big.Int).SetUint64(uint64(r.GasUsed)))) != 0 {
 				t.Fatalf("zero price fees: %+v", r)
 			}
 		}

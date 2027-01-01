@@ -51,6 +51,29 @@ func installedTestRange(t *testing.T, n *Node, start, end uint64) (testRangeVeri
 	return testRangeVerifier{j}, proof, load
 }
 
+// Stop at the next durable progress marker, before the range publishes.
+func interruptAfterRangeStep(t *testing.T, n *Node, install func() error) {
+	t.Helper()
+	parent := n.Head()
+	n.afterSync = func(stage string) {
+		if stage == "signature-height" {
+			panic(stage)
+		}
+	}
+	defer func() {
+		n.afterSync = nil
+		if r := recover(); r != "signature-height" {
+			t.Fatalf("expected an interruption after a range step, got %v", r)
+		}
+		if n.Head() != parent || n.History().Head() != parent {
+			t.Fatal("published an interior range endpoint")
+		}
+	}()
+	if err := install(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestScheduledRevealRecovery(t *testing.T) {
 	t.Parallel()
 	img := testgenesis.Approved(t)

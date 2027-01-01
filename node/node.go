@@ -938,27 +938,11 @@ func (n *Node) restoreHead() error {
 	// Eligibility belongs to the parent at OpenTime. The installed state
 	// may already have changed the roster or jailed the last member.
 	eligible := -1
-	// Rebuild only derived prices for NORMALs actually reverified on startup.
-	// Apply repairs after the replay reaches the independently published head.
 	prices := n.cl.NewBatch()
 	defer prices.Close()
-	var priceErr error
-	store := storage.NewExecution(n.el, n.cl)
-	if err = n.working().replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
+	if err = n.replayForRecovery(context.Background(), published.H, prices, func(r *protocol.ReplayRecord, next transition) {
 		if n.runtime.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
-		}
-		if c := next.effect.Block(); priceErr == nil && c != nil && len(c.Block.Transactions()) != 0 {
-			hash := c.Block.Hash()
-			price, readErr := store.BlockDAPrice(hash)
-			if readErr != nil && !errors.Is(readErr, storage.ErrDAPriceUnavailable) {
-				priceErr = readErr
-				return
-			}
-			if readErr != nil || price != r.DAGasPrice {
-				slog.Warn("Rebuilding DA price index from verified NORMAL", "height", next.head.H, "block", hash, "indexed", price, "verified", r.DAGasPrice, "error", readErr)
-				priceErr = storage.PutDAPrice(prices, hash, r.DAGasPrice)
-			}
 		}
 	}); err != nil {
 		return err
@@ -968,9 +952,6 @@ func (n *Node) restoreHead() error {
 	}
 	if n.head != published {
 		return errors.New("stored head differs from replay")
-	}
-	if priceErr != nil {
-		return priceErr
 	}
 	if prices.ValueSize() != 0 {
 		if err := prices.Write(); err != nil {
@@ -991,7 +972,32 @@ func (n *Node) frozenExecution() execution.NormalContext {
 	return n.round().FrozenExecution()
 }
 
-func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
+// Stage price repairs only for reverified, transaction-bearing NORMALs. The
+// caller commits them after matching the published head or the range endpoint.
+func (n *installer) replayForRecovery(ctx context.Context, height uint64, repairs ethdb.KeyValueWriter, observe func(*protocol.ReplayRecord, transition)) error {
+	store := storage.NewExecution(n.el, n.cl)
+	return n.working().replayTo(ctx, height, func(r *protocol.ReplayRecord, next transition) error {
+		if observe != nil {
+			observe(r, next)
+		}
+		c := next.effect.Block()
+		if c == nil || len(c.Block.Transactions()) == 0 {
+			return nil
+		}
+		hash := c.Block.Hash()
+		price, err := store.BlockDAPrice(hash)
+		if err != nil && !errors.Is(err, storage.ErrDAPriceUnavailable) {
+			return err
+		}
+		if err == nil && price == r.DAGasPrice {
+			return nil
+		}
+		slog.Warn("Staging DA price index repair from verified NORMAL", "height", next.head.H, "block", hash, "indexed", price, "verified", r.DAGasPrice, "error", err)
+		return storage.PutDAPrice(repairs, hash, r.DAGasPrice)
+	})
+}
+
+func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition) error) error {
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1009,7 +1015,9 @@ func (n *workingState) replayTo(ctx context.Context, height uint64, observe func
 		}
 		next.native.Tree.EndTrace()
 		if observe != nil {
-			observe(r, next)
+			if err := observe(r, next); err != nil {
+				return fmt.Errorf("restore height %d: %w", next.head.H, err)
+			}
 		}
 		n.advance(next)
 	}
@@ -1040,11 +1048,14 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (_ *workingSt
 	if n.base != nil && height < n.base.Head.H {
 		return nil, execution.HistoryUnavailable("CL ledger", "H", n.base.Head.H)
 	}
-	var observe func(*protocol.ReplayRecord, transition)
+	var observe func(*protocol.ReplayRecord, transition) error
 	if m := telemetry.From(ctx); m != nil {
 		start := time.Now()
 		var verified uint64
-		observe = func(*protocol.ReplayRecord, transition) { verified++ }
+		observe = func(*protocol.ReplayRecord, transition) error {
+			verified++
+			return nil
+		}
 		defer func() {
 			m.LedgerHeights.WithLabelValues().Add(float64(verified))
 			m.LedgerReplay.WithLabelValues(telemetry.Result(retErr)).Observe(time.Since(start).Seconds())

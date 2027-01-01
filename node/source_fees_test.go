@@ -33,6 +33,19 @@ type sourceFeeVector struct {
 	TotalFees                    [2]hexutil.Uint64
 }
 
+func assertSingleTxReceipts(t *testing.T, client *gethrpc.Client, want *metisrpc.FeeReceipt, phase string) {
+	t.Helper()
+	var tx *metisrpc.FeeReceipt
+	if err := client.CallContext(t.Context(), &tx, "eth_getTransactionReceipt", want.TransactionHash); err != nil || !reflect.DeepEqual(tx, want) {
+		t.Fatalf("%s transaction receipt: %+v, %v", phase, tx, err)
+	}
+	ref := gethrpc.BlockNumberOrHashWithHash(want.BlockHash, true)
+	var block []*metisrpc.FeeReceipt
+	if err := client.CallContext(t.Context(), &block, "eth_getBlockReceipts", ref); err != nil || !reflect.DeepEqual(block, []*metisrpc.FeeReceipt{want}) {
+		t.Fatalf("%s block receipts: %+v, %v", phase, block, err)
+	}
+}
+
 func TestSourceUpdateFees(t *testing.T) {
 	t.Parallel()
 
@@ -259,7 +272,6 @@ func TestSourceUpdateFees(t *testing.T) {
 
 	t.Run("historical_fee_rpc", func(t *testing.T) {
 		check := cases[0]
-		ref := gethrpc.BlockNumberOrHashWithHash(check.head.ExecutionHash, true)
 		key := archivedDAPriceKey(check.head.ExecutionHash)
 		price, err := signed.cl.Get(key)
 		if err != nil {
@@ -271,8 +283,9 @@ func TestSourceUpdateFees(t *testing.T) {
 			}
 		})
 		var want *metisrpc.FeeReceipt
-		if err := client.CallContext(t.Context(), &want, "eth_getTransactionReceipt", check.txHash); err != nil || want == nil {
-			t.Fatal("missing baseline RPC receipt", err)
+		if err := client.CallContext(t.Context(), &want, "eth_getTransactionReceipt", check.txHash); err != nil || want == nil ||
+			want.TransactionHash != check.txHash || want.BlockHash != check.head.ExecutionHash {
+			t.Fatal("invalid baseline RPC receipt", err)
 		}
 		for _, tc := range []struct {
 			name string
@@ -286,14 +299,7 @@ func TestSourceUpdateFees(t *testing.T) {
 				if err := tc.edit(); err != nil {
 					t.Fatal(err)
 				}
-				var tx *metisrpc.FeeReceipt
-				var block []*metisrpc.FeeReceipt
-				if err := client.CallContext(t.Context(), &tx, "eth_getTransactionReceipt", check.txHash); err != nil || !reflect.DeepEqual(tx, want) {
-					t.Fatalf("transaction fallback: %+v, %v", tx, err)
-				}
-				if err := client.CallContext(t.Context(), &block, "eth_getBlockReceipts", ref); err != nil || !reflect.DeepEqual(block, []*metisrpc.FeeReceipt{want}) {
-					t.Fatalf("block fallback: %+v, %v", block, err)
-				}
+				assertSingleTxReceipts(t, client, want, "authenticated fallback")
 				replayKey := storage.ReplayKey(check.head.H)
 				original, err := signed.cl.Get(replayKey)
 				if err != nil {
@@ -324,13 +330,7 @@ func TestSourceUpdateFees(t *testing.T) {
 				if err := signed.cl.Put(key, price); err != nil {
 					t.Fatal(err)
 				}
-				tx, block = nil, nil
-				if err := client.CallContext(t.Context(), &tx, "eth_getTransactionReceipt", check.txHash); err != nil || !reflect.DeepEqual(tx, want) {
-					t.Fatalf("transaction receipt after restoring the price: %+v, %v", tx, err)
-				}
-				if err := client.CallContext(t.Context(), &block, "eth_getBlockReceipts", ref); err != nil || !reflect.DeepEqual(block, []*metisrpc.FeeReceipt{want}) {
-					t.Fatalf("block receipts after restoring the price: %+v, %v", block, err)
-				}
+				assertSingleTxReceipts(t, client, want, "restored index")
 			})
 		}
 		var unknown json.RawMessage
