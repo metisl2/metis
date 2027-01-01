@@ -2,6 +2,7 @@ package publication
 
 import (
 	"encoding/json"
+	"maps"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -143,57 +144,75 @@ func TestHistoricalRecoveryPolicies(t *testing.T) {
 	}
 	old, current := vector.Prefixes[0].ProofConfigHash, vector.HistoryUpgrade.Prefixes[0].ProofConfigHash
 	release.Policies = map[common.Hash]programPolicy{old: observer, current: signer}
-	recoveryReleases[route.Identity] = release
-	t.Cleanup(func() { delete(recoveryReleases, route.Identity) })
-	check := func(wantOld, wantCurrent programPolicy, knownPrefix bool) {
-		t.Helper()
-		approve, err := recoveryApproval(route)
-		if err != nil || approve == nil {
-			t.Fatal("missing historical release table", err)
-		}
-		if approve(old, 1, da.DevelopmentCodecVersion) != wantOld || approve(current, 1, da.DevelopmentCodecVersion) != wantCurrent ||
-			approve(word(99), 1, da.DevelopmentCodecVersion) != unknownProgram || approve(current, 2, da.DevelopmentCodecVersion) != unknownProgram {
-			t.Fatal("wrong historical recovery policy")
-		}
-		// A later signer approval cannot upgrade an earlier observer.
-		var prefix []Settlement
-		evidence := new(Evidence)
-		for _, hash := range []common.Hash{old, current} {
-			s := Settlement{Accepted: checkpoint.VerifiedAccepted{ProofConfigHash: hash}}
-			s.finalized = s.verifiedRange(evidence, approve(hash, 1, da.DevelopmentCodecVersion))
-			prefix = append(prefix, s)
-		}
-		if (prefix[0].AllowsUnsigned() && prefix[1].AllowsUnsigned()) != knownPrefix || prefix[1].AllowsUnsigned() != (wantCurrent != unknownProgram) {
-			t.Fatal("wrong History eligibility for the audited prefix", wantOld, wantCurrent)
-		}
-		prefix[0].Accepted.ProofConfigHash = current
-		if prefix[0].AllowsUnsigned() && prefix[1].AllowsUnsigned() {
-			t.Fatal("accepted a substituted historical configuration")
-		}
-	}
-	check(observer, signer, true)
-	for hash, p := range release.Route.Programs {
-		p.Enabled = false
-		release.Route.Programs[hash] = p
-	}
-	check(observer, signer, true)
+	// This prefix was observed under the original approvals. A later change
+	// only affects checks that reach the first use of the changed program.
 	live := ReplayPolicy{route, map[historyProgram]firstUse{
 		{old, 1, da.DevelopmentCodecVersion}:     {2, observer},
 		{current, 1, da.DevelopmentCodecVersion}: {5, signer},
 	}}
-	if err := live.Check(5); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name           string
+		change         func(*recoveryRelease)
+		earlier, later programPolicy
+		through        uint64
+	}{
+		{"original", nil, observer, signer, 5},
+		{"submissions disabled", func(r *recoveryRelease) {
+			for hash, p := range r.Route.Programs {
+				p.Enabled = false
+				r.Route.Programs[hash] = p
+			}
+		}, observer, signer, 5},
+		{"later withdrawal", func(r *recoveryRelease) { delete(r.Policies, current) }, observer, unknownProgram, 2},
+		{"later signer downgrade", func(r *recoveryRelease) { r.Policies[current] = observer }, observer, observer, 2},
+		{"earlier withdrawal", func(r *recoveryRelease) { delete(r.Policies, old) }, unknownProgram, signer, 0},
+		{"missing program after withdrawal", func(r *recoveryRelease) {
+			delete(r.Policies, old)
+			delete(r.Route.Programs, current)
+		}, unknownProgram, unknownProgram, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := release
+			local.Route.Programs = maps.Clone(release.Route.Programs)
+			local.Policies = maps.Clone(release.Policies)
+			if tc.change != nil {
+				tc.change(&local)
+			}
+			recoveryReleases[route.Identity] = local
+			t.Cleanup(func() { delete(recoveryReleases, route.Identity) })
+			approve, err := recoveryApproval(route)
+			if err != nil || approve == nil {
+				t.Fatal("missing historical release table", err)
+			}
+			for _, h := range []uint64{2, 5} {
+				if err := live.Check(h); (err == nil) != (h <= tc.through) {
+					t.Errorf("original policy through H%d, last valid endpoint H%d, got %v", h, tc.through, err)
+				}
+			}
+			if got := approve(word(99), 1, da.DevelopmentCodecVersion); got != unknownProgram {
+				t.Errorf("unknown program received policy %d", got)
+			}
+			if got := approve(current, 2, da.DevelopmentCodecVersion); got != unknownProgram {
+				t.Errorf("wrong protocol received policy %d", got)
+			}
+			evidence := new(Evidence)
+			for hash, want := range map[common.Hash]programPolicy{old: tc.earlier, current: tc.later} {
+				got := approve(hash, 1, da.DevelopmentCodecVersion)
+				if got != want {
+					t.Errorf("program %s policy %d, want %d", hash, got, want)
+				}
+				s := Settlement{Accepted: checkpoint.VerifiedAccepted{ProofConfigHash: hash}}
+				s.finalized = s.verifiedRange(evidence, got)
+				if s.AllowsUnsigned() != (want != unknownProgram) {
+					t.Errorf("wrong replay eligibility for %s", hash)
+				}
+				if hash == old {
+					s.Accepted.ProofConfigHash = current
+					if s.AllowsUnsigned() {
+						t.Fatal("accepted a substituted historical configuration")
+					}
+				}
+			}
+		})
 	}
-	delete(release.Policies, current)
-	if live.Check(2) != nil || live.Check(5) == nil {
-		t.Fatal("later withdrawal must affect only the later prefix")
-	}
-	release.Policies[current] = signer
-	delete(release.Policies, old)
-	if live.Check(2) == nil || live.Check(5) == nil {
-		t.Fatal("earlier withdrawal must block both prefixes")
-	}
-	check(unknownProgram, signer, false)
-	delete(release.Route.Programs, current)
-	check(unknownProgram, unknownProgram, false)
 }

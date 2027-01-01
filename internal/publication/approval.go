@@ -24,12 +24,14 @@ func (p programPolicy) allowsSigning() bool  { return p == signer }
 
 type approveProgram func(common.Hash, protocol.ProtocolVersion, protocol.DACodecVersion) programPolicy
 
-// Releases pin the deployment independently of evidence and operator files.
-// No production release is installed.
-var recoveryReleases = map[settlementview.Identity]struct {
+// A release pins the deployment independently of evidence and operator files.
+type recoveryRelease struct {
 	Route    prover.SettlementRoute
 	Policies map[common.Hash]programPolicy
-}{}
+}
+
+// No production release is installed.
+var recoveryReleases = map[settlementview.Identity]recoveryRelease{}
 
 func recoveryApproval(r Route) (approveProgram, error) {
 	if release, ok := recoveryReleases[r.Identity]; ok {
