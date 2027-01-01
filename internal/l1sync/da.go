@@ -184,7 +184,7 @@ func (s *Sync) matchDA(ctx context.Context, local uint64) bool {
 func (s *Sync) matchCandidate(ctx context.Context, c *daCandidate) (match, wait bool, err error) {
 	h, release := s.openHistory()
 	defer release()
-	r := h.Records()
+	r := h.Records().WithContext(ctx)
 	m := c.Manifest
 	if m.StartHeight <= r.HistoryBaseHeight() || m.EndHeight > r.Head().H {
 		return false, true, nil

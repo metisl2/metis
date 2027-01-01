@@ -103,7 +103,7 @@ func Restore(ctx context.Context, image *genesis.Image, n *metisnode.Node, histo
 			return protocol.Head{}, gap
 		}
 	}
-	head, err := Endpoint(n, settlement)
+	head, err := Endpoint(ctx, n, settlement)
 	if err != nil {
 		return protocol.Head{}, &Gap{last.Manifest.EndHeight, last.BatchID, nil, err}
 	}
@@ -132,7 +132,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 		}
 		return bad(m.StartHeight, nil, err)
 	}
-	parent, err := n.Records().BlockIDAt(m.StartHeight - 1)
+	parent, err := n.Records().WithContext(ctx).BlockIDAt(m.StartHeight - 1)
 	if err != nil {
 		return bad(m.StartHeight, nil, err)
 	}
@@ -155,7 +155,7 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 			return bad(h, nil, err)
 		}
 	}
-	head, err := n.Records().InstalledHeadAt(m.EndHeight)
+	head, err := n.Records().WithContext(ctx).InstalledHeadAt(m.EndHeight)
 	if err != nil || head.H != m.EndHeight || head.BlockID != m.LastBlockID {
 		return bad(m.EndHeight, nil, errors.Join(err, errors.New("replayed Batch differs from its registered last block")))
 	}
@@ -165,14 +165,14 @@ func replayBatch(ctx context.Context, image *genesis.Image, n *metisnode.Node, h
 // Compare any installed signed or unsigned prefix before replaying new heights.
 func Apply(ctx context.Context, n *metisnode.Node, history string, height uint64, input *protocol.ReplayRecord) error {
 	if height <= n.Head().H {
-		installed, err := n.Records().InstalledReplay(height)
+		installed, err := n.Records().WithContext(ctx).InstalledReplay(height)
 		if err != nil {
 			return err
 		}
 		if !installed.EqualInputs(input) {
 			// A damaged local opening or two encodings of the same block
 			// do not establish a pair of conflicting authenticated blocks.
-			id, err := n.Records().BlockIDAt(height)
+			id, err := n.Records().WithContext(ctx).BlockIDAt(height)
 			if err != nil {
 				return err
 			}
@@ -201,12 +201,12 @@ func Apply(ctx context.Context, n *metisnode.Node, history string, height uint64
 
 // Endpoint compares the installed head and Outbox at the
 // settlement's last height with its Accepted record.
-func Endpoint(n *metisnode.Node, settlement publication.Settlement) (protocol.Head, error) {
-	head, match, err := n.History().MatchAnchor(settlement.Accepted.StateAnchor)
+func Endpoint(ctx context.Context, n *metisnode.Node, settlement publication.Settlement) (protocol.Head, error) {
+	head, match, err := n.History().WithContext(ctx).MatchAnchor(settlement.Accepted.StateAnchor)
 	const reason = "replayed endpoint differs from Accepted"
 	if err == nil && match == metisnode.AnchorMismatch {
 		a := settlement.Accepted
-		local, err := n.Records().InstalledHeadAt(a.H)
+		local, err := n.Records().WithContext(ctx).InstalledHeadAt(a.H)
 		if err != nil {
 			return protocol.Head{}, err
 		}
@@ -315,7 +315,7 @@ func CheckInstalledHistory(ctx context.Context, n *metisnode.Node, dir fs.FS, he
 	if err != nil || src == nil {
 		return err
 	}
-	record, err := n.Records().InstalledReplay(height)
+	record, err := n.Records().WithContext(ctx).InstalledReplay(height)
 	if err != nil {
 		return err
 	}

@@ -70,7 +70,7 @@ func Finalized(ctx context.Context, out io.Writer, image *genesis.Image, dir, hi
 			result.CommonHead, result.VerifiedThrough = n.Records().GenesisHead(), 0
 		}
 		all := settlements
-		settlements, through, err = resumeReplay(n, checkpointPath, settlements, snapshot != "")
+		settlements, through, err = resumeReplay(ctx, n, checkpointPath, settlements, snapshot != "")
 		if err != nil {
 			return err
 		}
@@ -159,7 +159,7 @@ func finalizedFailure(n *metisnode.Node, settlement publication.Settlement, caus
 // always an Accepted endpoint, so it matches the end of one settlement and
 // never a Batch inside one. Heights installed past it are compared with the
 // accepted replay inputs again when the following settlement is replayed.
-func resumeReplay(n *metisnode.Node, path string, settlements []publication.Settlement, seedSnapshot bool) ([]publication.Settlement, uint64, error) {
+func resumeReplay(ctx context.Context, n *metisnode.Node, path string, settlements []publication.Settlement, seedSnapshot bool) ([]publication.Settlement, uint64, error) {
 	if n.Head().H > settlements[len(settlements)-1].Accepted.H {
 		return nil, 0, errors.New("destination is ahead of the finalized target")
 	}
@@ -191,7 +191,7 @@ func resumeReplay(n *metisnode.Node, path string, settlements []publication.Sett
 		}
 		// The authenticated endpoints have already been compared. A saved
 		// cursor can select a matching one but supplies no finality itself.
-		actual, err := n.Records().InstalledHeadAt(saved.Head.H)
+		actual, err := n.Records().WithContext(ctx).InstalledHeadAt(saved.Head.H)
 		if err != nil || actual != saved.Head {
 			return nil, 0, errors.Join(err, errors.New("replay checkpoint differs from installed history"))
 		}
@@ -199,16 +199,27 @@ func resumeReplay(n *metisnode.Node, path string, settlements []publication.Sett
 			break
 		}
 		if settlement.Finalized() {
-			base, _ := n.SnapshotHead()
-			for _, prior := range settlements[:i+1] {
-				if prior.Accepted.H > base.H && !n.Recovered(prior.Accepted.H, prior.AcceptedID) {
-					return nil, 0, errors.New("replay checkpoint lacks complete authenticated intervals")
-				}
+			if err := checkRecoveredIntervals(ctx, n, settlements[:i+1]); err != nil {
+				return nil, 0, err
 			}
 		}
 		return settlements[i+1:], actual.H, nil
 	}
 	return nil, 0, errors.New("replay checkpoint does not belong to the requested finalized history")
+}
+
+// A valid cursor cannot stand in for the local records it would skip.
+func checkRecoveredIntervals(ctx context.Context, n *metisnode.Node, prior []publication.Settlement) error {
+	base, _ := n.SnapshotHead()
+	for _, s := range prior {
+		if s.Accepted.H <= base.H {
+			continue
+		}
+		if err := n.CheckRecovered(ctx, s.Accepted.H, s.AcceptedID); err != nil {
+			return fmt.Errorf("replay checkpoint lacks complete authenticated intervals: %w", err)
+		}
+	}
+	return nil
 }
 
 // replayToCheckpoint replays one settlement and then saves the cursor at its

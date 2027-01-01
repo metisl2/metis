@@ -132,7 +132,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
-			if left, through, err := resumeReplay(stage.node, path, []publication.Settlement{batch}, false); err != nil || len(left) != 1 || through != 0 {
+			if left, through, err := resumeReplay(t.Context(), stage.node, path, []publication.Settlement{batch}, false); err != nil || len(left) != 1 || through != 0 {
 				t.Fatalf("signed prefix could not resume from Genesis: %d, %v", through, err)
 			}
 			other := inputs[0]
@@ -175,7 +175,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 		if wrongPost {
 			testBatch.Accepted.ExecutionRoot[0] ^= 1
 		}
-		_, err = settled.Endpoint(stage.node, testBatch)
+		_, err = settled.Endpoint(t.Context(), stage.node, testBatch)
 		if wrongPost {
 			if err == nil {
 				t.Fatal("accepted mismatched post anchor")
@@ -329,7 +329,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 		if err != nil || saved != (replayCheckpoint{first.AcceptedID, installed(1)}) {
 			t.Fatalf("cursor left the last settlement boundary: %+v, %v", saved, err)
 		}
-		left, through, err := resumeReplay(n, cursor, settlements, false)
+		left, through, err := resumeReplay(t.Context(), n, cursor, settlements, false)
 		if err != nil || len(left) != 1 || left[0].AcceptedID != second.AcceptedID || through != 1 {
 			t.Fatalf("resume does not restart the unfinished settlement: %d left, H%d, %v", len(left), through, err)
 		}
@@ -353,13 +353,13 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	if err := saveReplayCheckpoint(filepath.Dir(interior), interior, replayCheckpoint{second.AcceptedID, installed(4)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := resumeReplay(n, interior, settlements, false); err == nil {
+	if _, _, err := resumeReplay(t.Context(), n, interior, settlements, false); err == nil {
 		t.Fatal("resumed from the end of an interior Batch")
 	}
 	if err := saveReplayCheckpoint(filepath.Dir(interior), interior, replayCheckpoint{second.AcceptedID, installed(1)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := resumeReplay(n, interior, settlements, false); err == nil || n.Halted() {
+	if _, _, err := resumeReplay(t.Context(), n, interior, settlements, false); err == nil || n.Halted() {
 		t.Fatal("a wrong cursor ID alone must fail without a halt")
 	}
 
@@ -417,7 +417,7 @@ func TestReplaySettlementOfSeveralBatches(t *testing.T) {
 	if err != nil || saved != (replayCheckpoint{second.AcceptedID, installed(6)}) {
 		t.Fatalf("cursor after the settlement: %+v, %v", saved, err)
 	}
-	if left, through, err := resumeReplay(n, cursor, settlements, false); err != nil || len(left) != 0 || through != 6 {
+	if left, through, err := resumeReplay(t.Context(), n, cursor, settlements, false); err != nil || len(left) != 0 || through != 6 {
 		t.Fatalf("resume at the settlement boundary: %d left, H%d, %v", len(left), through, err)
 	}
 }

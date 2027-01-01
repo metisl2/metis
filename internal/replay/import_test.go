@@ -140,7 +140,7 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	}
 	cursor := filepath.Join(stage.dir, "genesis", replayCheckpointFile)
 	pub := publication.Settlement{Accepted: record, AcceptedID: trust.AcceptedID}
-	if _, through, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, true); err != nil || through != record.H {
+	if _, through, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, true); err != nil || through != record.H {
 		t.Fatalf("matching checkpoint: H%d, %v", through, err)
 	}
 	stale := replayCheckpoint{AcceptedID: trust.AcceptedID, Head: stage.node.Head()}
@@ -148,10 +148,10 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	if err := saveReplayCheckpoint(filepath.Dir(cursor), cursor, stale); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("stale cursor must fail without a halt: %v", err)
 	}
-	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, true); err != nil {
+	if _, _, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, true); err != nil {
 		t.Fatal(err)
 	}
 	// Model the output of the finality verifier. A different Settlement
@@ -162,12 +162,12 @@ func testSnapshotFinalizedIdentity(t *testing.T, img *genesis.Image, run string)
 	other := trust.Route.Instance
 	other[0] ^= 1
 	pub.AcceptedID = id(other)
-	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("different instance must fail without a halt: %v", err)
 	}
 	pub.Accepted.ProofConfigHash[0] ^= 1
 	pub.AcceptedID = id(trust.Route.Instance)
-	if _, _, err := resumeReplay(stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
+	if _, _, err := resumeReplay(t.Context(), stage.node, cursor, []publication.Settlement{pub}, false); err == nil || stage.node.Halted() {
 		t.Fatalf("a recomputed ID lacks an authenticated publication: %v", err)
 	}
 	// Exercise the durable handoff of a verified contradiction independently

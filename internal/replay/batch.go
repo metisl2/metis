@@ -71,7 +71,7 @@ func installRecords(ctx context.Context, n *metisnode.Node, history, signed stri
 				return fmt.Errorf("height %d: %w", h, errors.Join(ErrCandidate, err))
 			}
 		}
-		head, err := n.Records().InstalledHeadAt(h)
+		head, err := n.Records().WithContext(ctx).InstalledHeadAt(h)
 		if err != nil {
 			return err
 		}

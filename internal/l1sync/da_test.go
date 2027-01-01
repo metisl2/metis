@@ -236,6 +236,59 @@ func TestDAFinalizedSync(t *testing.T) {
 		data := raw
 		return types.Log{Address: s.route.Address, BlockNumber: block, Topics: []common.Hash{publication.BatchRegistered, id}, Data: data}
 	}
+	t.Run("reopen pending Batch", func(t *testing.T) {
+		// A valid tail alone cannot bind the interior. Preserve the verified
+		// bitmap, then require a fresh local match before closing the gap.
+		store := daTestDB(t)
+		local := installed(t, 5)
+		worker := daTestSync(t, local, image, store, instance)
+		bad := tail
+		bad.AuthListCommitment[0] ^= 1
+		id, err := bad.ID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := publication.Point{Number: 100, Hash: word(5)}
+		x := worker.da.index
+		x.pending[id] = &daCandidate{Manifest: bad, Matched: true, Tail: local.Head(), Proof: proof}
+		x.dirty[id] = true
+		if err := worker.commitDA(); err != nil {
+			t.Fatal(err)
+		}
+		worker = daTestSync(t, local, image, store, instance)
+		x = worker.da.index
+		if c := x.pending[id]; c == nil || c.Proof != proof || c.Matched {
+			t.Fatal("pending publication lost or admitted before matching")
+		}
+		if worker.matchDA(t.Context(), local.Head().H) || x.pending[id] != nil || x.prefix.Head.H != 0 {
+			t.Fatal("restored tail authenticated different Batch obligations")
+		}
+	})
+	t.Run("saved Accepted selector", func(t *testing.T) {
+		local := installed(t, 5)
+		worker := daTestSync(t, local, image, daTestDB(t), instance)
+		if err := worker.publish(func(v *protocol.SettlementFacts) {
+			v.Finalized, v.FinalizedID = new(local.Head().BlockAnchor()), word(10)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		x := worker.da.index
+		x.prefix.Head, x.prefix.AcceptedID = local.Head(), word(11)
+		if err := worker.commitDA(); err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.loadDA(); err != nil || worker.da.index.prefix.Head.H != 0 || local.Halted() {
+			t.Fatal("saved AcceptedID supplied authority for the wrong prefix", err)
+		}
+		x = worker.da.index
+		x.prefix.Head, x.prefix.AcceptedID = local.Head(), word(10)
+		if err := worker.commitDA(); err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.loadDA(); err != nil || worker.da.index.prefix != x.prefix {
+			t.Fatal("lost the authenticated prefix", err)
+		}
+	})
 	t.Run("unknown tail before registration", func(t *testing.T) {
 		worker := daTestSync(t, n, image, daTestDB(t), instance)
 		x := worker.da.index

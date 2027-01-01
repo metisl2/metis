@@ -11,10 +11,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
-	"github.com/metisl2/metis/chainview"
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/publication"
 	"github.com/metisl2/metis/internal/telemetry"
+	"github.com/metisl2/metis/node"
 	"github.com/metisl2/metis/protocol"
 )
 
@@ -164,14 +164,36 @@ func (s *Sync) loadDA() error {
 	records := h.Records()
 	prefix := daPrefix{Genesis: records.GenesisHead().BlockID, Network: s.route.Network, Instance: s.route.Instance}
 	x := &daIndex{prefix: prefix, pending: make(map[common.Hash]*daCandidate), dirty: make(map[common.Hash]bool), reset: true}
-	if err := s.restorePrefix(x, records); err != nil {
+	if err := s.restorePrefix(x, h); err != nil {
 		return err
 	}
 	s.da.index = x
 	return nil
 }
 
-func (s *Sync) restorePrefix(x *daIndex, records chainview.Records) error {
+// A saved AcceptedID selects a specific reauthenticated endpoint.
+// A matching local commit or a later L1 tip cannot replace it.
+func (p daPrefix) matchesFinality(h *node.History) (bool, error) {
+	if p.AcceptedID == (common.Hash{}) {
+		return true, nil
+	}
+	floor, id, err := h.DAFloor()
+	if err != nil || floor == nil || floor.H < p.Head.H {
+		return false, err
+	}
+	if floor.H == p.Head.H {
+		return id == p.AcceptedID, nil
+	}
+	for _, r := range h.FinalizedCandidates(p.Head.H - 1) {
+		if r.Head.H == p.Head.H {
+			return r.ID == p.AcceptedID, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Sync) restorePrefix(x *daIndex, h *node.History) error {
+	records := h.Records()
 	var saved daPrefix
 	ok, err := readDA(s, daHeadKey, &saved)
 	if err != nil || !ok {
@@ -182,6 +204,9 @@ func (s *Sync) restorePrefix(x *daIndex, records chainview.Records) error {
 		return nil
 	}
 	if saved.Head.H > 0 {
+		if matches, err := saved.matchesFinality(h); err != nil || !matches {
+			return err
+		}
 		got, err := records.InstalledHeadAt(saved.Head.H)
 		if err != nil {
 			return err
@@ -254,9 +279,10 @@ func (s *Sync) restoreCandidates(x *daIndex, count int) (bool, error) {
 		if c.Matched && (c.Proof.Number == 0 || c.Tail.H != c.Manifest.EndHeight || c.Tail.BlockID != c.Manifest.LastBlockID) {
 			return false, nil
 		}
-		// Keep the tail as a local identity witness, but do not re-admit
-		// this interval until the current installation matches it.
-		c.Matched = false
+		// A persisted tail does not authenticate all the local Replay rows.
+		// Rebuild each pending Batch on its first match after restart. The
+		// authenticated bitmap remains usable without another L1 query.
+		c.Matched, c.Tail = false, protocol.Head{}
 		x.pending[id] = &c
 	}
 	if err := iter.Error(); err != nil {

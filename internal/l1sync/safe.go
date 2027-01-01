@@ -205,7 +205,7 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 		if err != nil {
 			return nil, common.Hash{}, err
 		}
-		match, err := s.matchesInstalledSafe(record)
+		match, err := s.matchesInstalledSafe(ctx, record)
 		if err != nil {
 			return nil, common.Hash{}, err
 		}
@@ -222,10 +222,10 @@ func (s *Sync) safeAccepted(ctx context.Context, left *ethclient.Client, header 
 	return chosen, chosenID, nil
 }
 
-func (s *Sync) matchesInstalledSafe(record checkpoint.VerifiedAccepted) (bool, error) {
+func (s *Sync) matchesInstalledSafe(ctx context.Context, record checkpoint.VerifiedAccepted) (bool, error) {
 	view, release := s.openHistory()
 	defer release()
-	_, match, err := view.MatchAnchor(record.StateAnchor)
+	_, match, err := view.WithContext(ctx).MatchAnchor(record.StateAnchor)
 	return match == node.AnchorMatched, err
 }
 
