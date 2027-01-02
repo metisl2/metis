@@ -312,10 +312,7 @@ func (c *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions, frozen
 		return nil, nil, failure, nil
 	}
 	withdrawals, delta, err := c.finishBlockBody(evm, txs, frozen)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("finish block: %w", err)
-	}
-	return withdrawals, delta, nil, nil
+	return withdrawals, delta, nil, err
 }
 
 // finishBlockBody prices the bid, applies withdrawals and runs EndBlock.
