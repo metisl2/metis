@@ -19,9 +19,8 @@ import (
 )
 
 const (
-	summaryListDepth = 24
-	gloasBlockRoots  = 352
-	gloasSummaries   = 2950
+	gloasBlockRoots = 352
+	gloasSummaries  = 2950
 )
 
 type Anchor struct {
@@ -42,7 +41,7 @@ type Opening struct {
 // summaryIndex identifies block_summary_root, the first field of the indexed Summary.
 func (a Anchor) summaryIndex(slot uint64) uint64 {
 	field := uint64(gloasSummaries)
-	return (((field * 2) << summaryListDepth) + slot/a.Preset.HistoricalSlots()) * 2
+	return (((field * 2) << l1source.HistoricalRootsDepth) + slot/a.Preset.HistoricalSlots()) * 2
 }
 
 func verifyBranch(root common.Hash, index uint64, hashes []common.Hash, leaf common.Hash) error {
@@ -57,7 +56,7 @@ func (a Anchor) Verify(p Opening) (*types.Header, error) {
 	slotsPerRoot := a.Preset.HistoricalSlots()
 	vectorDepth := bits.TrailingZeros64(slotsPerRoot)
 	slot := p.Block.Slot
-	if slot <= a.firstExecutionSlot || slot >= a.Slot || a.Slot/slotsPerRoot > 1<<summaryListDepth {
+	if slot <= a.firstExecutionSlot || slot >= a.Slot || a.Slot/slotsPerRoot > l1source.HistoricalRootsLimit {
 		return nil, errors.New("block outside supported checkpoint history")
 	}
 	field := uint64(gloasBlockRoots)
@@ -65,7 +64,7 @@ func (a Anchor) Verify(p Opening) (*types.Header, error) {
 		field = a.summaryIndex(slot)
 		// The vector, Summary container and list's 24-level data tree precede
 		// the length sibling. Authenticate the list extent for this post-Capella genesis.
-		lengthSibling := vectorDepth + 1 + summaryListDepth
+		lengthSibling := vectorDepth + 1 + l1source.HistoricalRootsDepth
 		var count common.Hash
 		binary.LittleEndian.PutUint64(count[:], a.Slot/slotsPerRoot)
 		if len(p.StateBranch) <= lengthSibling || p.StateBranch[lengthSibling] != count {

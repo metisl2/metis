@@ -37,11 +37,7 @@ func (p Preset) committeeProof(c *altair.SyncCommittee, root common.Hash, index 
 	if c == nil || len(c.Pubkeys) != p.committeeSize() {
 		return errors.New("wrong sync committee size")
 	}
-	d, err := p.SSZ()
-	if err != nil {
-		return err
-	}
-	leaf, err := d.HashTreeRoot(c)
+	leaf, err := p.SSZ().HashTreeRoot(c)
 	if err != nil {
 		return err
 	}

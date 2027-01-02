@@ -18,10 +18,7 @@ import (
 )
 
 func (a Anchor) stateTree(raw []byte, slot uint64) (*treeproof.Node, error) {
-	d, err := a.Preset.SSZ()
-	if err != nil {
-		return nil, err
-	}
+	d := a.Preset.SSZ()
 	var s gloas.BeaconState
 	if err := d.UnmarshalSSZ(&s, raw); err != nil {
 		return nil, err
@@ -46,12 +43,9 @@ func branch(t *treeproof.Node, i uint64) ([]common.Hash, error) {
 
 func (a Anchor) blockTree(raw []byte, slot uint64) (beacon.Header, *treeproof.Node, error) {
 	var h beacon.Header
-	d, err := a.Preset.SSZ()
-	if err != nil {
-		return h, nil, err
-	}
+	d := a.Preset.SSZ()
 	var b gloas.SignedBeaconBlock
-	if err = d.UnmarshalSSZ(&b, raw); err != nil {
+	if err := d.UnmarshalSSZ(&b, raw); err != nil {
 		return h, nil, err
 	}
 	m := b.Message
@@ -73,7 +67,7 @@ func (a Anchor) Build(slot uint64, stateSSZ, blockSSZ, periodSSZ []byte, h *type
 	slotsPerRoot := a.Preset.HistoricalSlots()
 	vectorDepth := bits.TrailingZeros64(slotsPerRoot)
 	var p Opening
-	if slot >= a.Slot || a.Slot/slotsPerRoot > 1<<summaryListDepth || h == nil {
+	if slot >= a.Slot || a.Slot/slotsPerRoot > l1source.HistoricalRootsLimit || h == nil {
 		return p, errors.New("invalid history interval or missing execution header")
 	}
 	tree, err := a.stateTree(stateSSZ, a.Slot)

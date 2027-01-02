@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"math/bits"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/attestantio/go-eth2-client/spec/capella"
@@ -17,6 +19,7 @@ import (
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/pk910/dynamic-ssz/sszutils"
 
 	"github.com/metisl2/metis/internal/jsonfile"
 	"github.com/metisl2/metis/l1source"
@@ -65,16 +68,45 @@ func TestRegisteredBlockExecutionFact(t *testing.T) {
 	reg := fixture[Registration](t, "window/recent-registration")
 	id := common.HexToHash("0xc5ba85a16f1e814b89ab25326667583057fd4d102bfbde5d42a3e5f1720f4a43")
 	header := fixture[types.Header](t, "window/recent.execution")
+	other := fixture[types.Header](t, "window/target.execution")
 	raw := ssz(t, "window/recent.block")
-	if err := reg.VerifyBlock(id, HistoryV1, windowRules(reg.Network, "mainnet"), raw, header.Hash()); err != nil {
+	for _, tc := range []struct {
+		name      string
+		preset    l1source.Preset
+		block     []byte
+		execution common.Hash
+		valid     bool
+	}{
+		{"mainnet", l1source.Mainnet, raw, header.Hash(), true},
+		{"archive without preset", "", raw, header.Hash(), true},
+		{"wrong preset", l1source.Minimal, raw, header.Hash(), false},
+		{"different execution", l1source.Mainnet, raw, other.Hash(), false},
+		{"different Beacon block", l1source.Mainnet, ssz(t, "window/target.block"), header.Hash(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := reg.VerifyBlock(id, HistoryV1, windowRules(reg.Network, tc.preset), tc.block, tc.execution)
+			if (err == nil) != tc.valid {
+				t.Fatalf("VerifyBlock returned %v, want valid=%t", err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestMinimalETH1VoteLimit(t *testing.T) {
+	d := l1source.Minimal.SSZ()
+	var state gloas.BeaconState
+	if err := d.UnmarshalSSZ(&state, ssz(t, "minimal/window/recent.state")); err != nil {
 		t.Fatal(err)
 	}
-	other := fixture[types.Header](t, "window/target.execution")
-	if err := reg.VerifyBlock(id, HistoryV1, windowRules(reg.Network, "mainnet"), raw, other.Hash()); err == nil {
-		t.Fatal("accepted execution from a different block")
+	// The archived votes fit under both 31 and 32, which have the same tree
+	// depth. A full minimal voting period spans four eight-slot epochs.
+	state.ETH1DataVotes = slices.Repeat([]*phase0.ETH1Data{state.ETH1Data}, 32)
+	if _, err := d.GetTree(&state); err != nil {
+		t.Fatalf("32 votes: %v", err)
 	}
-	if err := reg.VerifyBlock(id, HistoryV1, windowRules(reg.Network, "mainnet"), ssz(t, "window/target.block"), header.Hash()); err == nil {
-		t.Fatal("accepted a different Beacon block")
+	state.ETH1DataVotes = append(state.ETH1DataVotes, state.ETH1Data)
+	if _, err := d.GetTree(&state); !errors.Is(err, sszutils.ErrListTooBig) {
+		t.Fatalf("33 votes: got %v, want ErrListTooBig", err)
 	}
 }
 
@@ -103,10 +135,7 @@ func TestHistoricalSummary(t *testing.T) {
 				nodes = nodes[:len(nodes)/2]
 			}
 			summaries := []*capella.HistoricalSummary{{BlockSummaryRoot: nodes[0]}}
-			d, err := tc.preset.SSZ()
-			if err != nil {
-				t.Fatal(err)
-			}
+			d := tc.preset.SSZ()
 			var s gloas.BeaconState
 			if e := d.UnmarshalSSZ(&s, ssz(t, tc.dir+"recent.state")); e != nil {
 				t.Fatal(e)
@@ -138,7 +167,7 @@ func TestHistoricalSummary(t *testing.T) {
 			if _, e = a.Build(target, state, block, nil, &h); e == nil {
 				t.Fatal("accepted missing boundary state")
 			}
-			for _, sibling := range []int{0, vectorDepth, vectorDepth + 1 + summaryListDepth, len(p.StateBranch) - 1} {
+			for _, sibling := range []int{0, vectorDepth, vectorDepth + 1 + l1source.HistoricalRootsDepth, len(p.StateBranch) - 1} {
 				p.StateBranch[sibling][0] ^= 1
 				if _, e = a.Verify(p); e == nil {
 					t.Fatalf("accepted altered historical path at %d", sibling)
