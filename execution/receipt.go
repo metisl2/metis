@@ -31,13 +31,13 @@ type TransactionReceipt struct {
 	DAFee, TotalNetworkFee *big.Int
 }
 
-func (c History) TransactionReceipt(hash common.Hash) (*TransactionReceipt, error) {
+func (c History) TransactionReceipt(ctx context.Context, hash common.Hash) (*TransactionReceipt, error) {
 	record, err := c.store.Receipt(hash, c.ExecutionHeight())
 	if err != nil || record == nil {
 		return nil, err
 	}
 	tx, receipt, h := record.Tx, record.Receipt, record.Header
-	price, err := c.receiptPrice(h)
+	price, err := c.receiptPrice(ctx, h)
 	if err != nil {
 		return nil, err
 	}
@@ -50,12 +50,12 @@ func (c History) TransactionReceipt(hash common.Hash) (*TransactionReceipt, erro
 }
 
 // A well-formed local index is trusted between installation and rebuild.
-func (c History) receiptPrice(h *types.Header) (uint64, error) {
+func (c History) receiptPrice(ctx context.Context, h *types.Header) (uint64, error) {
 	price, err := c.store.BlockDAPrice(h.Hash())
 	if !errors.Is(err, storage.ErrDAPriceUnavailable) {
 		return price, err
 	}
-	return c.RecoverDAPrice(h)
+	return c.RecoverDAPrice(ctx, h)
 }
 
 func pricedReceipt(signer types.Signer, tx *types.Transaction, receipt *types.Receipt, price uint64, envelopeUnits uint32) (*TransactionReceipt, error) {
@@ -103,7 +103,7 @@ func (c History) BlockReceipts(h *types.Header) (types.Receipts, types.Transacti
 	return receipts, txs, c.deriveReceipts(h, receipts, txs)
 }
 
-func (c History) BlockFeeReceipts(h *types.Header) ([]*TransactionReceipt, error) {
+func (c History) BlockFeeReceipts(ctx context.Context, h *types.Header) ([]*TransactionReceipt, error) {
 	receipts, txs, err := c.BlockReceipts(h)
 	if err != nil {
 		return nil, err
@@ -112,7 +112,7 @@ func (c History) BlockFeeReceipts(h *types.Header) ([]*TransactionReceipt, error
 	if len(receipts) == 0 {
 		return output, nil
 	}
-	price, err := c.receiptPrice(h)
+	price, err := c.receiptPrice(ctx, h)
 	if err != nil {
 		return nil, err
 	}

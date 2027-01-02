@@ -80,6 +80,14 @@ func (n *Node) Context(ctx context.Context) context.Context {
 }
 func From(ctx context.Context) *Node { n, _ := ctx.Value(contextKey{}).(*Node); return n }
 
+// WithoutNode isolates a disposable replay from the live node's counters,
+// gauges and logs. Keep deadlines and cancellation, but prevent replay from
+// writing height attributes onto the caller's maintenance span.
+func WithoutNode(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, contextKey{}, (*Node)(nil))
+	return trace.ContextWithSpanContext(ctx, trace.SpanContextFromContext(ctx))
+}
+
 func New(ctx context.Context, c Config, role string, output io.Writer) (*Node, error) {
 	var level slog.Level
 	if c.Level != "" {
@@ -209,13 +217,13 @@ func Kind(kind uint8) string {
 
 // ObserveDAPriceFallback counts attempts even if the installed history is
 // unavailable. A hot block with a missing index should not flood the node log.
-func (n *Node) ObserveDAPriceFallback(h *types.Header) {
+func (n *Node) ObserveDAPriceFallback(ctx context.Context, h *types.Header) {
 	if n == nil {
 		return
 	}
 	n.daPriceFallbacks.Inc()
 	n.firstDAPriceFallback.Do(func() {
-		n.Logger.Warn("Missing or malformed DA price index, checking installed NORMAL", "block", h.Hash(), "number", h.Number)
+		Log(n.Context(ctx), slog.LevelWarn, "Missing or malformed DA price index, checking installed NORMAL", "block", h.Hash(), "number", h.Number)
 	})
 }
 

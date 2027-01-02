@@ -55,7 +55,7 @@ func captureFeeHistory(t *testing.T, n *Node, header *types.Header) feeHistory {
 		t.Fatal("fee history fixture has no canonical header")
 	}
 	hash, height := header.Hash(), header.Number.Uint64()
-	receipts, err := n.ExecutionChain().BlockFeeReceipts(header)
+	receipts, err := n.ExecutionChain().BlockFeeReceipts(t.Context(), header)
 	if err != nil || len(receipts) == 0 {
 		t.Fatalf("E%d %s requires a transaction-bearing block: %v", height, hash, err)
 	}
@@ -140,7 +140,7 @@ func (want feeHistory) assertBlock(t *testing.T, n *Node) {
 	if string(rawdb.ReadReceiptsRLP(n.el, want.hash, want.height)) != want.rawReceipt {
 		t.Fatalf("E%d persisted receipts changed", want.height)
 	}
-	receipts, err := n.ExecutionChain().BlockFeeReceipts(header)
+	receipts, err := n.ExecutionChain().BlockFeeReceipts(t.Context(), header)
 	if err != nil || len(receipts) != len(want.receipts) {
 		t.Fatalf("E%d has %d receipts, want %d: %v", want.height, len(receipts), len(want.receipts), err)
 	}
@@ -160,7 +160,7 @@ func (want feeHistory) assertTxLookup(t *testing.T, n *Node, indexed bool) {
 		if (height != nil) != indexed || indexed && *height != want.height {
 			t.Fatalf("E%d transaction %s index entry, want present at this height %v: %v", want.height, tx.tx, indexed, height)
 		}
-		receipt, err := chain.TransactionReceipt(tx.tx)
+		receipt, err := chain.TransactionReceipt(t.Context(), tx.tx)
 		if err != nil || (receipt != nil) != indexed {
 			t.Fatalf("E%d receipt %s, want lookup available %v: %v", want.height, tx.tx, indexed, err)
 		}

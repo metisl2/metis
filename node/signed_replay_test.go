@@ -100,7 +100,7 @@ func TestSignedReplayFromLocalParent(t *testing.T) {
 			}
 		})
 	}
-	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "observer", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

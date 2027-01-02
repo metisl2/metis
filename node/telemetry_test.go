@@ -3,23 +3,28 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	gethrpc "github.com/ethereum/go-ethereum/rpc"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"go.opentelemetry.io/otel"
 
 	"github.com/metisl2/metis/consensus"
 	"github.com/metisl2/metis/internal/signing"
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/internal/testtrace"
 	"github.com/metisl2/metis/protocol"
 	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
@@ -180,7 +185,7 @@ func TestProductionTelemetry(t *testing.T) {
 		t.Run(fmt.Sprintf("interrupt_after_%d", cut), func(t *testing.T) {
 			dir := t.TempDir()
 			dst := installed(t, dir, img)
-			m, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+			m, err := telemetry.New(t.Context(), telemetry.Config{}, "observer", io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -274,7 +279,7 @@ func TestInstalledGaugesAfterRestart(t *testing.T) {
 	if err := n.Close(); err != nil {
 		t.Fatal(err)
 	}
-	m, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	m, err := telemetry.New(t.Context(), telemetry.Config{}, "observer", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +326,7 @@ func TestDAPriceTelemetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			fees := captureFeeHistory(t, seed, seed.GetHeaderByNumber(1))
-			want, err := metisrpc.ReadReceipt(seed.ExecutionChain(), fees.receipts[0].tx)
+			want, err := metisrpc.ReadReceipt(t.Context(), seed.ExecutionChain(), fees.receipts[0].tx)
 			if err != nil || want == nil {
 				t.Fatal("baseline receipt", err)
 			}
@@ -331,7 +336,7 @@ func TestDAPriceTelemetry(t *testing.T) {
 			}
 
 			var logs bytes.Buffer
-			m, err := telemetry.New(t.Context(), telemetry.Config{Format: "json", Level: level}, "full", &logs)
+			m, err := telemetry.New(t.Context(), telemetry.Config{Format: "json", Level: level}, "observer", &logs)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -343,13 +348,35 @@ func TestDAPriceTelemetry(t *testing.T) {
 			t.Cleanup(func() { _ = n.Close() })
 			fees.assertBlock(t, n)
 			client := (&requestHistory{t: t, replica: n}).rpcClient()
+			checkAttempts := func(count int) {
+				t.Helper()
+				expected := fmt.Sprintf(`# HELP metis_da_price_fallbacks_total Receipt price lookups that fall back to installed NORMAL history.
+# TYPE metis_da_price_fallbacks_total counter
+metis_da_price_fallbacks_total %d
+`, count)
+				if err := testutil.GatherAndCompare(m.Registry, strings.NewReader(expected), "metis_da_price_fallbacks_total"); err != nil {
+					t.Fatal(err)
+				}
+			}
 			assertSingleTxReceipts(t, client, want, "repaired index")
-			if err := n.cl.Delete(key); err != nil {
+			checkAttempts(0)
+			replayKey := storage.ReplayKey(1)
+			record, err := n.cl.Get(replayKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(n.cl.Delete(key), n.cl.Delete(replayKey)); err != nil {
+				t.Fatal(err)
+			}
+			assertReceiptRPCError(t, client, want, -32001, "historical DA price unavailable")
+			checkAttempts(2)
+			if err := n.cl.Put(replayKey, record); err != nil {
 				t.Fatal(err)
 			}
 			for range 2 {
 				assertSingleTxReceipts(t, client, want, "missing index")
 			}
+			checkAttempts(6)
 			if exists, err := n.cl.Has(key); err != nil || exists {
 				t.Fatal("receipt fallback changed the price index", err)
 			}
@@ -360,7 +387,7 @@ func TestDAPriceTelemetry(t *testing.T) {
 					Level, Role, Msg string
 					Block            common.Hash
 				}
-				if err := decoder.Decode(&event); err != nil || event.Level != "WARN" || event.Role != "full" || event.Block != fees.hash {
+				if err := decoder.Decode(&event); err != nil || event.Level != "WARN" || event.Role != "observer" || event.Block != fees.hash {
 					t.Fatalf("unexpected DA price log: %+v, %v", event, err)
 				}
 				messages = append(messages, event.Msg)
@@ -372,12 +399,80 @@ func TestDAPriceTelemetry(t *testing.T) {
 			if !slices.Equal(messages, expected) {
 				t.Errorf("node log messages %q, want %q", messages, expected)
 			}
-			const metric = "metis_da_price_fallbacks_total"
-			if err := testutil.GatherAndCompare(m.Registry, strings.NewReader(`# HELP metis_da_price_fallbacks_total Receipt price lookups that fall back to installed NORMAL history.
-# TYPE metis_da_price_fallbacks_total counter
-metis_da_price_fallbacks_total 4
-`), metric); err != nil {
-				t.Error(err)
+		})
+	}
+}
+
+// Each endpoint gets a fresh observer because only the first fallback logs.
+func TestDAPriceFallbackTrace(t *testing.T) {
+	defer otel.SetTracerProvider(otel.GetTracerProvider())
+	otel.SetTracerProvider(telemetry.RPCProvider{})
+	source := archivedSourceDirectory(t)
+	image := testgenesis.ApprovedFrom(t, source)
+	for _, method := range []string{"eth_getTransactionReceipt", "eth_getBlockReceipts"} {
+		t.Run(method, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := image.Install(dir); err != nil {
+				t.Fatal(err)
+			}
+			endpoint, collected := testtrace.Collect(t)
+			var logs bytes.Buffer
+			cfg := telemetry.Config{Format: "json", Level: "warn", Endpoint: endpoint, SampleRatio: 1}
+			m, err := telemetry.New(t.Context(), cfg, "observer", &logs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, err := OpenNodeContext(m.Context(t.Context()), dir, image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = n.Close() })
+			if err := n.ReplayDirectory(t.Context(), source, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			fees := captureFeeHistory(t, n, n.GetHeaderByNumber(1))
+			if err := n.cl.Delete(archivedDAPriceKey(fees.hash)); err != nil {
+				t.Fatal(err)
+			}
+			rpcServer, err := metisrpc.NewServer(n.InstalledView, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(rpcServer.Stop)
+			server := httptest.NewServer(m.ObserveHTTP(rpcServer))
+			t.Cleanup(server.Close)
+			client, err := gethrpc.DialContext(t.Context(), server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Close)
+			var got []*metisrpc.FeeReceipt
+			if method == "eth_getTransactionReceipt" {
+				var one *metisrpc.FeeReceipt
+				err = client.CallContext(t.Context(), &one, method, fees.receipts[0].tx)
+				got = []*metisrpc.FeeReceipt{one}
+			} else {
+				err = client.CallContext(t.Context(), &got, method, fees.hash)
+			}
+			// Wait for the HTTP handler to end its parent span before flushing.
+			server.Close()
+			m.Close()
+			if err != nil || len(got) != 1 || got[0] == nil || got[0].DAGasPrice != 875_001 {
+				t.Fatalf("recovered receipt %v: %v", got, err)
+			}
+			spans := collected()
+			root, call := spans["node.rpc"], spans["rpc.chain"]
+			if root == nil || call == nil || !bytes.Equal(root.TraceId, call.TraceId) || !bytes.Equal(root.SpanId, call.ParentSpanId) {
+				t.Fatal("missing RPC trace or wrong parent")
+			}
+			var event struct {
+				TraceID string `json:"trace_id"`
+				SpanID  string `json:"span_id"`
+				Block   common.Hash
+			}
+			if err := json.Unmarshal(logs.Bytes(), &event); err != nil || event.Block != fees.hash ||
+				event.TraceID != hex.EncodeToString(call.TraceId) || event.SpanID != hex.EncodeToString(call.SpanId) {
+				t.Fatalf("fallback warning does not identify the sampled RPC call: %s, %v", logs.String(), err)
 			}
 		})
 	}

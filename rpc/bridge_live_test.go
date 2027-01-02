@@ -199,7 +199,7 @@ func runBridgeLiveStep(t *testing.T) {
 		if len(a.Header) == 0 {
 			t.Fatal("expected NORMAL")
 		}
-		receipts, err := n.ExecutionChain().BlockFeeReceipts(n.CurrentHeader())
+		receipts, err := n.ExecutionChain().BlockFeeReceipts(t.Context(), n.CurrentHeader())
 		if err != nil || len(receipts) != len(txs) {
 			t.Fatal("missing ordinary transactions", err)
 		}

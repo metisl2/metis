@@ -183,7 +183,7 @@ func TestPooledFees(t *testing.T) {
 		t.Fatalf("geth receipts: got %d, want %d", len(upstream), len(pending))
 	}
 	for i, raw := range pending {
-		rebuilt, err := n.ExecutionChain().TransactionReceipt(crypto.Keccak256Hash(raw))
+		rebuilt, err := n.ExecutionChain().TransactionReceipt(t.Context(), crypto.Keccak256Hash(raw))
 		if err != nil || rebuilt == nil || !reflect.DeepEqual(rebuilt.Receipt, upstream[i]) {
 			t.Fatalf("transaction %d differs from geth receipt: %+v, %v", i, rebuilt, err)
 		}
@@ -404,7 +404,7 @@ func TestPoolRepricesAtCommonHead(t *testing.T) {
 		defer func() { n.afterSync = nil }()
 		raw := f.tx(4, n.frozen.Hub, 0, "proposeDAPricing", hubDAPricing{1, 1, 1, next, next})
 		f.normal(raw)
-		rc, err := metisrpc.ReadReceipt(n.ExecutionChain(), crypto.Keccak256Hash(raw))
+		rc, err := metisrpc.ReadReceipt(t.Context(), n.ExecutionChain(), crypto.Keccak256Hash(raw))
 		if err != nil || rc == nil || uint64(rc.DAGasPrice) != prev || n.daPrice() != next {
 			t.Fatalf("frozen price: %+v %v", rc, err)
 		}

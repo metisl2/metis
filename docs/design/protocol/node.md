@@ -238,7 +238,7 @@ The historical transaction Trace restores the true execution environment of this
 
 #### 8.5.2 Observability
 
-The [node telemetry interface](../../guides/node-observability.md) defines process-local counters, installed-state gauges, monotonic durations and local trace correlation. Signing, installation and remote declarations have separate observation points. A startup WAL replay that publishes a new CommonHead contributes one installation. Readers can scrape the last published head and its L1 origin during an active production round. JSON-RPC returns code `-32001` for unavailable published execution headers, block bodies, receipts and indexed transactions, preserving the diagnostic message for each missing data type. The node derives consensus and finality exclusively from authenticated protocol inputs.
+The [node telemetry interface](../../guides/node-observability.md) defines process-local counters, installed-state gauges, monotonic durations and local trace correlation. Signing, installation and remote declarations have separate observation points. A startup WAL replay that publishes a new CommonHead contributes one installation. Temporary Archive recovery checks leave the live node's installation counters and published gauges unchanged. Maintenance and network requests remain observable. Readers can scrape the last published head and its L1 origin during an active production round. JSON-RPC returns code `-32001` for unavailable published execution headers, block bodies, receipts and indexed transactions, preserving the diagnostic message for each missing data type. The node derives consensus and finality exclusively from authenticated protocol inputs.
 
 | Metrics | Must distinguish between |
 | --- | --- |

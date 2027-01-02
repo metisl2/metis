@@ -482,10 +482,10 @@ func isolatedReceipts(t *testing.T, dir string, image *genesis.Image) {
 			}
 		}
 		cl.failure = errors.New("index I/O failure")
-		if _, err := chain.TransactionReceipt(block.Transactions()[0].Hash()); !errors.Is(err, cl.failure) {
+		if _, err := chain.TransactionReceipt(t.Context(), block.Transactions()[0].Hash()); !errors.Is(err, cl.failure) {
 			t.Fatal("masked transaction I/O", err)
 		}
-		if _, err := chain.BlockFeeReceipts(block.Header()); !errors.Is(err, cl.failure) {
+		if _, err := chain.BlockFeeReceipts(t.Context(), block.Header()); !errors.Is(err, cl.failure) {
 			t.Fatal("masked block I/O", err)
 		}
 		cl.failure = nil
@@ -520,12 +520,12 @@ func checkPriceConflicts(t *testing.T, n *Node) {
 		t.Fatal(err)
 	}
 	chain := n.ExecutionChain()
-	block, err := chain.BlockFeeReceipts(h)
+	block, err := chain.BlockFeeReceipts(t.Context(), h)
 	if err != nil || len(block) != 2 || block[0].DAGasPrice != 35499 {
 		t.Fatal("unmodified E80 recovery", err)
 	}
 	tx := block[0].Receipt.TxHash
-	if receipt, err := chain.TransactionReceipt(tx); err != nil || receipt == nil || receipt.DAGasPrice != 35499 {
+	if receipt, err := chain.TransactionReceipt(t.Context(), tx); err != nil || receipt == nil || receipt.DAGasPrice != 35499 {
 		t.Fatal("unmodified E80 transaction", err)
 	}
 	const (
@@ -535,10 +535,10 @@ func checkPriceConflicts(t *testing.T, n *Node) {
 	)
 	checkRejected := func(name, want string) {
 		t.Helper()
-		if receipts, err := chain.BlockFeeReceipts(h); receipts != nil || err == nil || err.Error() != want {
+		if receipts, err := chain.BlockFeeReceipts(t.Context(), h); receipts != nil || err == nil || err.Error() != want {
 			t.Fatalf("%s block recovery: got %v, want %s", name, err, want)
 		}
-		if receipt, err := chain.TransactionReceipt(tx); receipt != nil || err == nil || err.Error() != want {
+		if receipt, err := chain.TransactionReceipt(t.Context(), tx); receipt != nil || err == nil || err.Error() != want {
 			t.Fatalf("%s transaction recovery: got %v, want %s", name, err, want)
 		}
 	}
@@ -591,7 +591,7 @@ func TestInterruptedRangeDAPrice(t *testing.T) {
 	src := replayedSource(t, 2)
 	verifier, proof, load := installedTestRange(t, src, 1, 2)
 	fees := captureFeeHistory(t, src, src.GetHeaderByNumber(1))
-	want, err := metisrpc.ReadReceipt(src.ExecutionChain(), fees.receipts[0].tx)
+	want, err := metisrpc.ReadReceipt(t.Context(), src.ExecutionChain(), fees.receipts[0].tx)
 	if err != nil || want == nil || want.DAGasPrice != 875_001 || want.DAFee == nil || want.DAFee.ToInt().Cmp(big.NewInt(152_250_174)) != 0 {
 		t.Fatal("unexpected H1 receipt", want, err)
 	}

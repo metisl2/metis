@@ -552,7 +552,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 	var upstreamReceipts types.Receipts
 	for i, tx := range block.Transactions() {
 		vanillaState.SetTxContext(tx.Hash(), i, uint32(i+1))
-		restored, err := metisrpc.ReadReceipt(recovered.ExecutionChain(), tx.Hash())
+		restored, err := metisrpc.ReadReceipt(t.Context(), recovered.ExecutionChain(), tx.Hash())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -561,7 +561,7 @@ func fullBlockSystemWork(t *testing.T, f *requestHistory, history *l1source.Hist
 			t.Fatal(err)
 		}
 		upstreamReceipts = append(upstreamReceipts, want)
-		rc, err := metisrpc.ReadReceipt(f.replica.ExecutionChain(), tx.Hash())
+		rc, err := metisrpc.ReadReceipt(t.Context(), f.replica.ExecutionChain(), tx.Hash())
 		if err != nil || rc == nil || !reflect.DeepEqual(restored, rc) || want.Status != types.ReceiptStatusFailed || uint64(rc.Status) != want.Status || uint64(rc.GasUsed) != want.GasUsed || want.GasUsed != gasLimits[i] || uint64(rc.DAGasUsed) != 128 {
 			t.Fatalf("execution and DA receipt %d: %+v %v", i, rc, err)
 		}

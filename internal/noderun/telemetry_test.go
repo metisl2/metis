@@ -3,11 +3,7 @@ package noderun
 import (
 	"bytes"
 	"io"
-
-	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,14 +11,14 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/internal/testkeys"
+	"github.com/metisl2/metis/internal/testtrace"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/protocol"
+	"github.com/metisl2/metis/snapshot"
 )
 
 func TestMetricsDuringProduction(t *testing.T) {
@@ -69,32 +65,8 @@ func TestNodeOperationTraces(t *testing.T) {
 	if err := local.host.Connect(t.Context(), info); err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
-	spans := make(map[string]*tracepb.Span)
-	collectorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		var req collector.ExportTraceServiceRequest
-		if err = proto.Unmarshal(raw, &req); err != nil {
-			t.Error(err)
-			return
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		for _, resource := range req.ResourceSpans {
-			for _, scope := range resource.ScopeSpans {
-				for _, s := range scope.Spans {
-					spans[s.Name] = s
-				}
-			}
-		}
-		w.Header().Set("Content-Type", "application/x-protobuf")
-	}))
-	defer collectorServer.Close()
-	metrics, err := telemetry.New(t.Context(), telemetry.Config{SampleRatio: 1, Endpoint: collectorServer.URL}, "validator", io.Discard)
+	endpoint, collected := testtrace.Collect(t)
+	metrics, err := telemetry.New(t.Context(), telemetry.Config{SampleRatio: 1, Endpoint: endpoint}, "validator", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +93,7 @@ func TestNodeOperationTraces(t *testing.T) {
 		t.Fatal("sync did not install the archived head")
 	}
 	metrics.Close()
-	mu.Lock()
-	defer mu.Unlock()
+	spans := collected()
 	for _, pair := range [][2]string{{"node.produce", "production.context"}, {"sync.install", "sync.replay_local"}, {"node.sync", "sync.install"}, {"node.sync", "sync.bundle_fetch"}} {
 		parent, child := spans[pair[0]], spans[pair[1]]
 		if parent == nil || child == nil || !bytes.Equal(parent.SpanId, child.ParentSpanId) || !bytes.Equal(parent.TraceId, child.TraceId) {
@@ -194,5 +165,58 @@ func TestSignedOpenJailGauges(t *testing.T) {
 	check(2, -1)
 	if !strings.Contains(logs.String(), "all recoverable sequencers temporarily jailed") {
 		t.Fatal("missing jail alert")
+	}
+}
+
+// A temporary Archive node independently installs H1, but the live node has
+// only one production and its current auction must remain visible.
+func TestArchiveRecoveryTelemetry(t *testing.T) {
+	m, err := telemetry.New(t.Context(), telemetry.Config{}, "observer", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	ctx := m.Context(t.Context())
+	source := unpackHistory(t, "source")
+	live := serviceAtGenesis(t, source, HistoryFull)
+	live.metrics = m
+	live.host.SetTelemetry(m)
+	if err := live.bootstrap(ctx, source, 1); err != nil {
+		t.Fatal(err)
+	}
+	head := live.node.Head()
+	m.ObserveRoster(head, 2, []uint64{0, 0})
+	m.ObserveOpen(protocol.Open{Parent: head, Height: head.H + 1, Attempt: 1, OpenTime: head.Time + 1})
+	check := func() {
+		t.Helper()
+		produced := testutil.ToFloat64(m.Production.WithLabelValues("auction")) + testutil.ToFloat64(m.Production.WithLabelValues("validator"))
+		installed := testutil.ToFloat64(m.Installed.WithLabelValues("normal"))
+		roster := m.Availability(head)
+		if live.node.Head() != head || produced != 1 || installed != 1 || roster == nil || roster.Attempt != 1 {
+			t.Fatalf("live H%d, produced %g, installed %g, availability %+v", live.node.Head().H, produced, installed, roster)
+		}
+	}
+	check()
+	stage, end := telemetry.Start(ctx, "maintenance", "state_prune")
+	defer end("ok")
+	for range 2 {
+		archive := serviceAtGenesis(t, source, HistoryArchive)
+		if err := archive.bootstrap(t.Context(), source, 1); err != nil {
+			t.Fatal(err)
+		}
+		archive.handlers(t.Context(), false)
+		info := peer.AddrInfo{ID: archive.host.ID(), Addrs: archive.host.Addrs()}
+		if err := live.host.Connect(stage, info); err != nil {
+			t.Fatal(err)
+		}
+		before := outboundCount(t, m, "history/manifest")
+		cursor, err := live.recoverArchiveRange(stage, info.ID, snapshot.Trust{}, false, head)
+		if err != nil || cursor.Head != head {
+			t.Fatalf("archive replay H%d: %v", cursor.Head.H, err)
+		}
+		if outboundCount(t, m, "history/manifest") <= before {
+			t.Fatal("lost live archive fetch metrics")
+		}
+		check()
 	}
 }

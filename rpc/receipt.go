@@ -1,6 +1,8 @@
 package rpc
 
 import (
+	"context"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -10,10 +12,10 @@ import (
 )
 
 // ReadReceipt reconstructs the wallet receipt at the published execution head.
-func ReadReceipt(n interface {
-	TransactionReceipt(common.Hash) (*execution.TransactionReceipt, error)
+func ReadReceipt(ctx context.Context, n interface {
+	TransactionReceipt(context.Context, common.Hash) (*execution.TransactionReceipt, error)
 }, hash common.Hash) (*FeeReceipt, error) {
-	r, err := n.TransactionReceipt(hash)
+	r, err := n.TransactionReceipt(ctx, hash)
 	if err != nil || r == nil {
 		return nil, err
 	}
@@ -63,13 +65,13 @@ type FeeReceipt struct {
 	TotalNetworkFee   *hexutil.Big    `json:"totalNetworkFee"`
 }
 
-func (a *ethAPI) GetBlockReceipts(ref rpc.BlockNumberOrHash) ([]*FeeReceipt, error) {
+func (a *ethAPI) GetBlockReceipts(ctx context.Context, ref rpc.BlockNumberOrHash) ([]*FeeReceipt, error) {
 	chain := a.read().ExecutionHistory()
 	h, err := rpcHeader(chain, ref)
 	if err != nil || h == nil {
 		return nil, err
 	}
-	receipts, err := chain.BlockFeeReceipts(h)
+	receipts, err := chain.BlockFeeReceipts(ctx, h)
 	if err != nil {
 		return nil, err
 	}

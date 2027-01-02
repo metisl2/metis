@@ -244,8 +244,8 @@ func (n *Node) publishInstalledView() error {
 
 func (n *History) ExecutionHeight() uint64 { return n.head.E }
 
-func (n *History) RecoverDAPrice(h *types.Header) (uint64, error) {
-	n.metrics.ObserveDAPriceFallback(h)
+func (n *History) RecoverDAPrice(ctx context.Context, h *types.Header) (uint64, error) {
+	n.metrics.ObserveDAPriceFallback(ctx, h)
 	return n.Records().NormalDAPrice(h)
 }
 

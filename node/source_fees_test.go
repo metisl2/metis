@@ -286,7 +286,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		if err := client.CallContext(t.Context(), &receipt, "eth_getTransactionReceipt", check.txHash); err != nil {
 			t.Fatal(err)
 		}
-		recovered, err := metisrpc.ReadReceipt(unsigned.ExecutionChain(), check.txHash)
+		recovered, err := metisrpc.ReadReceipt(t.Context(), unsigned.ExecutionChain(), check.txHash)
 		if err != nil || !reflect.DeepEqual(recovered, receipt) {
 			t.Fatalf("H%d unsigned recovery receipt differs from signed RPC: %v", height, err)
 		}
