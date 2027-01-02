@@ -120,7 +120,7 @@ func TestCandidateTransactions(t *testing.T) {
 		runtime = append(runtime, byte(op), byte(vm.PUSH1), byte(slot), byte(vm.SSTORE))
 	}
 	frozen := img.FrozenExecution()
-	if _, err := execution.ExecuteNormal(t.Context(), bc, parent, execution.ReplayFrom(func(common.Hash) (*state.StateDB, error) { return db, nil }), h, nil, frozen); err == nil || err.Error() != "missing native Hub consumer" {
+	if _, err := execution.ExecuteNormal(t.Context(), bc, parent, execution.ReplayFrom(func(common.Hash) (*state.StateDB, error) { return db, nil }), h, nil, frozen); !errors.Is(err, execution.ErrMissingHubConsumer) {
 		t.Fatalf("missing callback: %v", err)
 	}
 	frozen.Consume = func(cl.BidPayment, []protocol.HubRequest) (cl.EndBlockResolution, error) {

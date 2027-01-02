@@ -312,7 +312,10 @@ func (c *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions, frozen
 		return nil, nil, failure, nil
 	}
 	withdrawals, delta, err := c.finishBlockBody(evm, txs, frozen)
-	return withdrawals, delta, nil, err
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("finish block: %w", err)
+	}
+	return withdrawals, delta, nil, nil
 }
 
 // finishBlockBody prices the bid, applies withdrawals and runs EndBlock.
@@ -380,6 +383,9 @@ func (candidate *Candidate) setReceiptBlockHash() {
 
 type systemCaller func(*vm.EVM, common.Address, []byte, uint32) ([]byte, vm.GasBudget, error)
 
+// ErrMissingHubConsumer indicates that EndBlock cannot deliver requests to native state.
+var ErrMissingHubConsumer = errors.New("missing native Hub consumer")
+
 func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, bid native.BidPayment, post uint32, expectedDelta *big.Int, call systemCaller) error {
 	prefix, _, err := call(evm, frozen.Hub, dequeueSelector[:], post)
 	if err != nil {
@@ -396,7 +402,7 @@ func (candidate *Candidate) endBlock(evm *vm.EVM, frozen NormalContext, bid nati
 		}
 	}
 	if frozen.Consume == nil {
-		return errors.New("missing native Hub consumer")
+		return ErrMissingHubConsumer
 	}
 	outcomes, err := frozen.Consume(bid, requests)
 	if err != nil {

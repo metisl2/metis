@@ -366,7 +366,7 @@ func (f *requestHistory) installRecord(raw []byte) {
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		if _, err = f.replica.VerifyWitness(f.t.Context(), raw, bad); err == nil || err.Error() != "invalid native ledger preimage" {
+		if _, err = f.replica.VerifyWitness(f.t.Context(), raw, bad); !errors.Is(err, state.ErrInvalidLedgerPreimage) {
 			f.t.Fatalf("altered maturity or FIFO principal witness: %v", err)
 		}
 	}
@@ -2944,7 +2944,7 @@ func checkKeyRevealEvidence(t *testing.T, verifier *Node, r *protocol.Record, st
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := verifier.VerifyWitness(t.Context(), step.Record, damaged); err == nil || err.Error() != "invalid native ledger preimage" {
+		if _, err := verifier.VerifyWitness(t.Context(), step.Record, damaged); !errors.Is(err, state.ErrInvalidLedgerPreimage) {
 			t.Fatalf("corrupt %s preimage: %v", evidence.name, err)
 		}
 		leaf.Data = original
