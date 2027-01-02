@@ -11,9 +11,11 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -41,6 +43,9 @@ type Node struct {
 	provider     *sdk.TracerProvider
 	remote       atomic.Pointer[RemoteHead]
 	availability atomic.Pointer[AuctionAvailability]
+
+	daPriceFallbacks     prometheus.Counter
+	firstDAPriceFallback sync.Once
 
 	Production, ValidatorTips, PenaltyCharges, TreasuryPaid, KeyRejections, KeyRefunds         *prometheus.CounterVec
 	PendingPenalty, LastEligible, HubQueued, HubExported, PendingKeys, EarliestKeyExpiry       *prometheus.GaugeVec
@@ -202,6 +207,18 @@ func Kind(kind uint8) string {
 	}
 }
 
+// ObserveDAPriceFallback counts attempts even if the installed history is
+// unavailable. A hot block with a missing index should not flood the node log.
+func (n *Node) ObserveDAPriceFallback(h *types.Header) {
+	if n == nil {
+		return
+	}
+	n.daPriceFallbacks.Inc()
+	n.firstDAPriceFallback.Do(func() {
+		n.Logger.Warn("Missing or malformed DA price index, checking installed NORMAL", "block", h.Hash(), "number", h.Number)
+	})
+}
+
 func (n *Node) register(role string) {
 	r := promauto.With(n.Registry)
 	counter := func(name, help string, labels ...string) *prometheus.CounterVec {
@@ -232,6 +249,7 @@ func (n *Node) register(role string) {
 	n.Fallbacks = counter("relay_fallbacks_total", "Successful operations through a fallback gateway.", "operation")
 	n.Payload = counter("p2p_payload_bytes_total", "Encoded application payload bytes transferred, excluding frame headers.", "direction")
 	n.Gossip = counter("p2p_gossip_validation_total", "Local gossip validator decisions.", "topic", "decision")
+	n.daPriceFallbacks = counter("da_price_fallbacks_total", "Receipt price lookups that fall back to installed NORMAL history.").WithLabelValues()
 	n.LedgerHeights = counter("ledger_replay_heights_total", "Consensus heights verified while reconstructing historical ledgers.")
 	n.LedgerReplay = hist("ledger_replay", "Elapsed time rebuilding a historical ledger.", buckets, "result")
 	n.StateDrain = hist("state_writer_wait", "Wait for exclusive access to the state generation.", buckets, "operation")

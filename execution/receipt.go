@@ -3,7 +3,6 @@ package execution
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -56,7 +55,6 @@ func (c History) receiptPrice(h *types.Header) (uint64, error) {
 	if !errors.Is(err, storage.ErrDAPriceUnavailable) {
 		return price, err
 	}
-	slog.Warn("Missing or malformed DA price index, checking installed NORMAL", "block", h.Hash(), "number", h.Number)
 	return c.RecoverDAPrice(h)
 }
 

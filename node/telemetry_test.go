@@ -3,9 +3,12 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -18,6 +21,7 @@ import (
 	"github.com/metisl2/metis/internal/testgenesis"
 	"github.com/metisl2/metis/internal/testkeys"
 	"github.com/metisl2/metis/protocol"
+	metisrpc "github.com/metisl2/metis/rpc"
 	rolesigner "github.com/metisl2/metis/signer"
 	"github.com/metisl2/metis/storage"
 )
@@ -303,5 +307,78 @@ func TestInstalledGaugesAfterRestart(t *testing.T) {
 		} else if got := testutil.ToFloat64(tc.gauge.WithLabelValues()); got != tc.want {
 			t.Errorf("%s = %g, want %g", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestDAPriceTelemetry(t *testing.T) {
+	source := archivedSourceDirectory(t)
+	image := testgenesis.ApprovedFrom(t, source)
+	for _, level := range []string{"error", "warn"} {
+		t.Run(level, func(t *testing.T) {
+			dir := t.TempDir()
+			seed := installed(t, dir, image)
+			if err := seed.ReplayDirectory(t.Context(), source, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			fees := captureFeeHistory(t, seed, seed.GetHeaderByNumber(1))
+			want, err := metisrpc.ReadReceipt(seed.ExecutionChain(), fees.receipts[0].tx)
+			if err != nil || want == nil {
+				t.Fatal("baseline receipt", err)
+			}
+			key := archivedDAPriceKey(fees.hash)
+			if err := errors.Join(seed.cl.Delete(key), seed.Close()); err != nil {
+				t.Fatal(err)
+			}
+
+			var logs bytes.Buffer
+			m, err := telemetry.New(t.Context(), telemetry.Config{Format: "json", Level: level}, "full", &logs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(m.Close)
+			n, err := OpenNodeContext(m.Context(t.Context()), dir, image)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = n.Close() })
+			fees.assertBlock(t, n)
+			client := (&requestHistory{t: t, replica: n}).rpcClient()
+			assertSingleTxReceipts(t, client, want, "repaired index")
+			if err := n.cl.Delete(key); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				assertSingleTxReceipts(t, client, want, "missing index")
+			}
+			if exists, err := n.cl.Has(key); err != nil || exists {
+				t.Fatal("receipt fallback changed the price index", err)
+			}
+			var messages []string
+			decoder := json.NewDecoder(&logs)
+			for decoder.More() {
+				var event struct {
+					Level, Role, Msg string
+					Block            common.Hash
+				}
+				if err := decoder.Decode(&event); err != nil || event.Level != "WARN" || event.Role != "full" || event.Block != fees.hash {
+					t.Fatalf("unexpected DA price log: %+v, %v", event, err)
+				}
+				messages = append(messages, event.Msg)
+			}
+			var expected []string
+			if level == "warn" {
+				expected = []string{"Staging DA price index repair from verified NORMAL", "Missing or malformed DA price index, checking installed NORMAL"}
+			}
+			if !slices.Equal(messages, expected) {
+				t.Errorf("node log messages %q, want %q", messages, expected)
+			}
+			const metric = "metis_da_price_fallbacks_total"
+			if err := testutil.GatherAndCompare(m.Registry, strings.NewReader(`# HELP metis_da_price_fallbacks_total Receipt price lookups that fall back to installed NORMAL history.
+# TYPE metis_da_price_fallbacks_total counter
+metis_da_price_fallbacks_total 4
+`), metric); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }

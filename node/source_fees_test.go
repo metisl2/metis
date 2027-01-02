@@ -46,6 +46,66 @@ func assertSingleTxReceipts(t *testing.T, client *gethrpc.Client, want *metisrpc
 	}
 }
 
+func assertReceiptRPCError(t *testing.T, client *gethrpc.Client, receipt *metisrpc.FeeReceipt, code int, message string) {
+	t.Helper()
+	for _, call := range []struct {
+		method string
+		arg    common.Hash
+	}{
+		{"eth_getTransactionReceipt", receipt.TransactionHash},
+		{"eth_getBlockReceipts", receipt.BlockHash},
+	} {
+		var got json.RawMessage
+		err := client.CallContext(t.Context(), &got, call.method, call.arg)
+		rpcErr, ok := errors.AsType[gethrpc.Error](err)
+		if !ok || rpcErr.ErrorCode() != code || err.Error() != message {
+			t.Fatalf("%s returned %s, %v, want %d %q", call.method, got, err, code, message)
+		}
+	}
+}
+
+func checkReceiptCommitment(t *testing.T, n *Node, client *gethrpc.Client, head protocol.Head, want *metisrpc.FeeReceipt) {
+	t.Helper()
+	priceKey := archivedDAPriceKey(want.BlockHash)
+	price, err := n.cl.Get(priceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := storage.CommitKey(head.H)
+	id, err := n.cl.Get(key)
+	if err != nil || !bytes.Equal(id, head.BlockID[:]) {
+		t.Fatal("unexpected installed commitment", err)
+	}
+	t.Cleanup(func() {
+		if err := errors.Join(n.cl.Put(key, id), n.cl.Put(priceKey, price)); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := errors.Join(n.cl.Delete(priceKey), n.cl.Delete(key)); err != nil {
+		t.Fatal(err)
+	}
+	if head == n.Head() {
+		assertSingleTxReceipts(t, client, want, "pinned CommonHead without CommitKey")
+		return
+	}
+	assertReceiptRPCError(t, client, want, -32001, "historical DA price unavailable")
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"short", id[1:]},
+		// Truncating to the last 32 bytes would silently accept this row.
+		{"long_with_correct_suffix", append([]byte{0xff}, id...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := n.cl.Put(key, tc.raw); err != nil {
+				t.Fatal(err)
+			}
+			assertReceiptRPCError(t, client, want, -32000, "invalid installed BlockID length")
+		})
+	}
+}
+
 func TestSourceUpdateFees(t *testing.T) {
 	t.Parallel()
 
@@ -245,6 +305,9 @@ func TestSourceUpdateFees(t *testing.T) {
 		if execution.Cmp(new(big.Int).SetUint64(uint64(vector.TotalFees[i]))) != 0 {
 			t.Fatalf("H%d total network fee differs from the shared vector", height)
 		}
+		t.Run("receipt_commitment/H"+strconv.Itoa(height), func(t *testing.T) {
+			checkReceiptCommitment(t, signed, client, *check.head, receipt)
+		})
 	}
 
 	if output != "" {
@@ -313,20 +376,7 @@ func TestSourceUpdateFees(t *testing.T) {
 						t.Error(err)
 					}
 				})
-				for _, call := range []struct {
-					method string
-					arg    common.Hash
-				}{
-					{"eth_getTransactionReceipt", check.txHash},
-					{"eth_getBlockReceipts", check.head.ExecutionHash},
-				} {
-					var got json.RawMessage
-					err := client.CallContext(t.Context(), &got, call.method, call.arg)
-					code, ok := errors.AsType[gethrpc.Error](err)
-					if !ok || code.ErrorCode() != -32001 || err.Error() != "historical DA price unavailable" {
-						t.Fatalf("%s returned %s, %v", call.method, got, err)
-					}
-				}
+				assertReceiptRPCError(t, client, want, -32001, "historical DA price unavailable")
 				if err := signed.cl.Put(key, price); err != nil {
 					t.Fatal(err)
 				}

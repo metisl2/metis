@@ -151,6 +151,7 @@ Compare `bid_gwei` with the parent `bid_balance_gwei`, local `bid_reserve_gwei` 
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `metis_rpc_http_requests_in_flight` | Gauge | HTTP requests inside the JSON-RPC handler, including time a state query spends waiting for state rotation. |
+| `metis_da_price_fallbacks_total` | Counter | Receipt price lookups that found a missing or malformed DA price index. Counts each attempt to read installed history, including failures, once per transaction or block lookup. The first fallback after node startup logs a warning with the block number and hash. Verified replay logs each staged repair separately. Both warnings follow the configured log level. |
 | `metis_ledger_replay_heights_total` | Counter | Heights verified while rebuilding historical native ledgers. Includes internal replay work with node telemetry. Current and verified predecessor ledger reads add zero. |
 | `metis_ledger_replay_duration_seconds{result}` | Histogram | Time reconstructing a ledger after admission. Compare with request duration to distinguish replay work from queueing. |
 | `metis_state_writer_wait_duration_seconds{operation}` | Histogram | Time waiting for exclusive access to the state generation for `range` installation or `rotation`. Excludes work after lock acquisition. |

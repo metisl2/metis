@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"maps"
 	"math/big"
 	"os"
@@ -59,6 +58,7 @@ type consensusStore interface {
 }
 
 type installedBackend struct {
+	metrics      *telemetry.Node
 	image        *genesis.Image
 	config       *params.ChainConfig
 	cl           consensusStore
@@ -91,8 +91,7 @@ type installedView = History
 
 type nodeRuntime struct {
 	historyWrites       func() historyWrites
-	matchedAt           historyWrites // protected by the coordinator
-	metrics             *telemetry.Node
+	matchedAt           historyWrites                                    // protected by the coordinator
 	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
 	keyRevealCounts     map[uint64]int
 	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
@@ -219,7 +218,7 @@ func (n *Node) publishInstalledView() error {
 			}
 		}
 		n.runtime.published.Store(&view)
-		if n.runtime.metrics != nil && (previous == nil || previous.head != view.head) {
+		if n.metrics != nil && (previous == nil || previous.head != view.head) {
 			var jailUntil []uint64
 			for _, index := range view.native.Registered {
 				member := view.native.Members[index]
@@ -227,7 +226,7 @@ func (n *Node) publishInstalledView() error {
 					jailUntil = append(jailUntil, member.JailUntil)
 				}
 			}
-			n.runtime.metrics.ObserveRoster(view.head, len(view.native.Registered), jailUntil)
+			n.metrics.ObserveRoster(view.head, len(view.native.Registered), jailUntil)
 		}
 		if n.OnExecutionHead != nil && previous != nil && view.head.E > previous.head.E {
 			n.OnExecutionHead(previous.head.E, view.head.E)
@@ -246,6 +245,7 @@ func (n *Node) publishInstalledView() error {
 func (n *History) ExecutionHeight() uint64 { return n.head.E }
 
 func (n *History) RecoverDAPrice(h *types.Header) (uint64, error) {
+	n.metrics.ObserveDAPriceFallback(h)
 	return n.Records().NormalDAPrice(h)
 }
 
@@ -375,11 +375,12 @@ func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.I
 func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
-		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
+		metrics: telemetry.From(ctx),
+		cl:      cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
 	}
 	n := &Node{
 		installedBackend: backend,
-		runtime:          &nodeRuntime{coordinator: c, metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
+		runtime:          &nodeRuntime{coordinator: c}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
 	n.settlement = settlementBackend{
 		current: new(atomic.Pointer[settlementObservation]), onConflict: n.persistSettlementConflict,
@@ -464,7 +465,7 @@ func (n *Node) restore(ctx context.Context) error {
 	}
 	// Restore state at the verified tip without recounting old installations.
 	// CL-only heights carry forward the most recent execution queue.
-	if m := n.runtime.metrics; m != nil {
+	if m := n.metrics; m != nil {
 		m.PendingPenalty.WithLabelValues().Set(float64(n.native.Custody.PendingPenaltyGwei))
 		exported, allocated, err := execution.ReadHubCursors(db, n.frozen.Hub)
 		if err != nil {
@@ -941,7 +942,7 @@ func (n *Node) restoreHead() error {
 	prices := n.cl.NewBatch()
 	defer prices.Close()
 	if err = n.replayForRecovery(context.Background(), published.H, prices, func(r *protocol.ReplayRecord, next transition) {
-		if n.runtime.metrics != nil && next.head.H == published.H {
+		if n.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
 		}
 	}); err != nil {
@@ -959,7 +960,7 @@ func (n *Node) restoreHead() error {
 		}
 	}
 	if eligible >= 0 {
-		n.runtime.metrics.LastEligible.WithLabelValues().Set(float64(eligible))
+		n.metrics.LastEligible.WithLabelValues().Set(float64(eligible))
 	}
 	return nil
 }
@@ -988,7 +989,9 @@ func (n *installer) replayForRecovery(ctx context.Context, height uint64, repair
 		if err == nil && price == r.DAGasPrice {
 			return nil
 		}
-		slog.Warn("Staging DA price index repair from verified NORMAL", "height", next.head.H, "block", hash, "indexed", price, "verified", r.DAGasPrice, "error", err)
+		if n.metrics != nil {
+			n.metrics.Logger.Warn("Staging DA price index repair from verified NORMAL", "height", next.head.H, "block", hash, "indexed", price, "verified", r.DAGasPrice, "error", err)
+		}
 		return storage.PutDAPrice(repairs, hash, r.DAGasPrice)
 	})
 }

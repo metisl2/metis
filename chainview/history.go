@@ -149,11 +149,10 @@ func (n Records) NormalDAPrice(h *types.Header) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	c, header := r.BuildContext(), r.Header
-	if header.NetworkInstanceID != n.image.NetworkInstanceID() || header.Height != height || header.Kind != uint8(protocol.Normal) ||
-		header.ExecutionHash != h.Hash() || header.ExecutionTime != h.Time || c.Parent.E != h.Number.Uint64()-1 ||
-		c.Height != height || c.NetworkInstanceID != header.NetworkInstanceID || c.Parent.H != height-1 || c.Parent.BlockID != header.ParentID ||
-		c.Parent.ExecutionHash != h.ParentHash || c.ExecutionTime != h.Time {
+	parent, header := r.BuildContext().Parent, r.Header
+	if r.CheckIdentity(height) != nil || header.NetworkInstanceID != n.image.NetworkInstanceID() || header.Kind != uint8(protocol.Normal) ||
+		header.ExecutionHash != h.Hash() || header.ExecutionTime != h.Time ||
+		parent.E != h.Number.Uint64()-1 || parent.ExecutionHash != h.ParentHash {
 		return 0, errors.New("installed NORMAL differs from execution header")
 	}
 	root, err := r.BodyRoot()
