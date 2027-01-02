@@ -244,6 +244,8 @@
     "dependencySSZFields": ["taskID:Bytes32", "programID:Bytes32", "verifyingKeyID:Bytes32", "formatID:Bytes32"],
     "builderCollection": {
       "scope": "Local Builder policy only. Keep fixed L1 publication groups.",
+      "configuration": "Omit a field to use its default. Reject explicit JSON null for MaxCollectDuration, TargetBatchBlobs and MinLastBlobFillPercent.",
+      "expandedBudget": "After a durable admission or complete prefix replay, seal before reading the next height when fewer than 534 bytes of V1 R remain (4-byte extent, 522-byte Validator prefix, 8-byte empty CandidateInput). Otherwise check actual entry and dictionary costs at admission.",
       "TargetBatchBlobs": {"default": 6, "minimum": 1, "maximum": 256, "type": "integer"},
       "MinLastBlobFillPercent": {"default": 87.5, "minimum": 0, "maximum": 100, "type": "number"},
       "sizeCut": "Use the complete sealed length including the extent and dictionary. Require at least TargetBatchBlobs occupied Blobs and max(1, ceil(130048 * MinLastBlobFillPercent / 100)) bytes in the current last Blob. Keep filling after crossing a Blob boundary.",

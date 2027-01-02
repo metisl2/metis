@@ -47,7 +47,7 @@ jq -n --arg url "$node" --arg path "$work/archive" --arg config "$cfg" --arg per
 "$bin" tx init --config "$cfg"
 combined(){
   : > "$work/listen"
-  "$bin" run --config "$work/da.json" > "$work/listen" &
+  "$bin" run --config "$1" > "$work/listen" &
   builder=$!
   listen
 }
@@ -78,7 +78,7 @@ publisher(){
   pub=$!
 }
 stop_publisher(){ kill "$pub"; wait "$pub"; pub=; }
-combined
+combined "$work/da.json"
 advance 1
 until curl -fsS "$api/builder/status" | jq -e '.BacklogPaused and .Pending==1 and .Ready==false and .State=="Ready" and .API=="Running" and .Publisher=="Running" ' > /dev/null; do
   ((SECONDS<deadline)); sleep 1
@@ -108,7 +108,9 @@ curl -fsS "$api/builder/status" | jq -e '.Ready and .Pending==0 and (.BacklogPau
 advance 2
 included 2
 stop_builder
-combined
+# Restart without a time limit. H3 must seal by size before H4 is available.
+jq 'del(.MaxCollectDuration) | .TargetBatchBlobs = 1 | .MinLastBlobFillPercent = 0' "$work/da.json" > "$work/da-untimed.json"
+combined "$work/da-untimed.json"
 advance 3
 included 3
 jq -e '(.BlobVersionedHashes|length)>6' "$work/3.batch.json"

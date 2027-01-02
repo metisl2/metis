@@ -180,6 +180,21 @@ func serveSelected(t *testing.T, live *Live, a *da.Archive) (string, context.Can
 }
 
 func TestBuilderCollectionStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wait time.Duration
+	}{
+		{"untimed", 0},
+		{"timed", 17 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkBuilderCollectionStatus(t, tc.wait)
+		})
+	}
+}
+
+func checkBuilderCollectionStatus(t *testing.T, wait time.Duration) {
+	t.Helper()
 	raw, err := os.ReadFile("../../spec/testvectors/normal.ssz")
 	if err != nil {
 		t.Fatal(err)
@@ -200,14 +215,19 @@ func TestBuilderCollectionStatus(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	status := func() *da.CollectionStatus {
+	type collection struct {
+		StartHeight, EndHeight uint64
+		CollectionStartedAt    time.Time
+		Deadline               json.RawMessage
+	}
+	status := func() *collection {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		body, err := ReadObject(ctx, "http://"+addr+"/builder/status", 4096)
 		var got struct {
 			API        string
-			Collection *da.CollectionStatus
+			Collection *collection
 		}
 		if err != nil || json.Unmarshal(body, &got) != nil || got.API != "Running" {
 			t.Fatal("builder status", string(body), err)
@@ -218,7 +238,7 @@ func TestBuilderCollectionStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: 17 * time.Minute}
+	policy := da.CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: wait}
 	var first time.Time
 	p, err := a.Collect(t.Context(), r.Open.Parent, da.SettlementTarget{}, schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
 		s := status()
@@ -228,10 +248,20 @@ func TestBuilderCollectionStatus(t *testing.T) {
 			}
 			return raw, nil
 		}
-		if s == nil || s.StartHeight != 1 || s.EndHeight != 1 || s.Deadline.Sub(s.CollectionStartedAt) != policy.MaxWait {
+		if s == nil || s.StartHeight != 1 || s.EndHeight != 1 {
 			t.Fatal("missing H1 collection while waiting for H2", s)
 		}
 		first = s.CollectionStartedAt
+		if wait == 0 {
+			if s.Deadline != nil {
+				t.Fatalf("untimed status must omit Deadline, got %s", s.Deadline)
+			}
+		} else {
+			var deadline time.Time
+			if err := json.Unmarshal(s.Deadline, &deadline); err != nil || !deadline.Equal(first.Add(wait)) {
+				t.Fatalf("wrong H1 deadline %s: %v", s.Deadline, err)
+			}
+		}
 		return nil, nil
 	})
 	if err != nil || first.IsZero() || !p.CollectionStartedAt.Equal(first) || status() != nil {

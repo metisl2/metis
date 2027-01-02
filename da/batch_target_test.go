@@ -96,6 +96,67 @@ func TestLowVolumeCollection(t *testing.T) {
 	}
 }
 
+func TestCollectionClockRollback(t *testing.T) {
+	raw, heads := mixedRecords(t)
+	for _, tc := range []struct {
+		name string
+		wait time.Duration
+	}{
+		{"untimed", 0},
+		{"timed", time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := OpenArchive(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Close() }()
+			stopped := errors.New("interrupted after H1")
+			policy := CollectionPolicy{Through: 2, Opening: testda.PublishedOpening, MaxWait: tc.wait}
+			_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) {
+				if h == 1 {
+					return raw[h], nil
+				}
+				return nil, stopped
+			})
+			if !errors.Is(err, stopped) {
+				t.Fatal(err)
+			}
+			// Move the saved timestamps together so the local clock precedes admission.
+			pending, err := a.pendingCollection()
+			if err != nil || pending.End != 1 {
+				t.Fatal("missing H1 prefix", err)
+			}
+			pending.First = pending.First.Add(time.Hour)
+			if !pending.Deadline.IsZero() {
+				pending.Deadline = pending.Deadline.Add(time.Hour)
+			}
+			storePending(t, a, pending)
+			deadline, parent, err := a.SealExpiredCollection(t.Context(), v1Schedule)
+			if err != nil || !deadline.IsZero() {
+				t.Fatal("unexpected deadline after rollback", deadline, err)
+			}
+			page, err := a.List(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wait == 0 {
+				if parent != heads[0] || len(page.IDs) != 0 {
+					t.Fatal("rollback sealed an untimed online prefix")
+				}
+				return
+			}
+			if parent != (protocol.Head{}) || len(page.IDs) != 1 {
+				t.Fatal("rollback failed to seal the timed prefix")
+			}
+			p, err := a.Get(page.IDs[0])
+			if err != nil || p.Manifest.LastBlockID != heads[1].BlockID || !p.CollectionStartedAt.Equal(pending.First) {
+				t.Fatal("changed H1 or its admission time", err)
+			}
+		})
+	}
+}
+
 func TestConfiguredBatchTarget(t *testing.T) {
 	// Independent boundaries for 130,048 payload bytes. A fractional
 	// requirement rounds up, and 0% still needs a byte in the target Blob.

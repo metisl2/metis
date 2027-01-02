@@ -84,7 +84,7 @@ Check the approved program identity, verifying key, `ProofConfigHash` and verifi
 
 Each Batch can carry up to 256 Blobs of 130,048 payload bytes each. The encoded stream (L), decompressed compact records (Q) and reconstructed canonical records (R) must each fit in 31.75 MiB (33,292,288 bytes), including the outer extent and complete dictionary. Both expanded Segment sizes are limited to 16 MiB. The 12 MiB native Record limit still applies. A full 64-Batch range can contain 2 GiB of raw Blobs. Size storage and measure peak memory for the actual processing path.
 
-All three settings are optional. Use `da.json` for `metis-da run` or the matching flags for `builder run` and `builder build`. Replace the old `--duration` flag with `--max-collect-duration` to retain a wait limit.
+All three settings are optional. Omit the field to use its default. An explicit JSON `null` for any of these settings stops startup with the field name. Use `da.json` for `metis-da run` or the matching flags for `builder run` and `builder build`. Replace the old `--duration` flag with `--max-collect-duration` to retain a wait limit.
 
 | Combined service field | Builder flag | Default | Allowed values |
 | --- | --- | --- | --- |
@@ -94,7 +94,7 @@ All three settings are optional. Use `da.json` for `metis-da run` or the matchin
 
 Normally the Builder seals a Batch when the encoded data occupies at least the target number of Blobs and the last Blob reaches the configured fill. With the defaults the first qualifying interval is 764,032 through 780,288 encoded bytes. At 780,289 bytes the Builder continues filling Blob seven. A setting of `0` accepts any occupied tail and `100` requires a full last Blob. Only the final group of each Batch may contain fewer than six Blobs per L1 transaction.
 
-**Default behavior.** The Builder keeps both size thresholds unchanged as the Batch ages. A hard limit or protocol version change can end collection earlier. Without a time limit, a partial Batch can stay open indefinitely if traffic stops. Settlement and withdrawals that depend on that Batch will also wait. An idle Builder never emits an empty Batch.
+**Default behavior.** The Builder keeps both size thresholds unchanged as the Batch ages. Hard limits and protocol version changes can end collection earlier. If the expanded byte budget cannot fit another Record, the Builder seals without waiting for the next height, even after restart. Without a time limit, a partial Batch with room for another Record can stay open indefinitely if traffic stops. Settlement and withdrawals that depend on that Batch will also wait. An idle Builder never emits an empty Batch.
 
 **To bound collection**, set `MaxCollectDuration` in the JSON file or add `--max-collect-duration` with a positive duration to the command below. Count from the first Record admitted locally. At expiry, the Builder stops admitting new Records and seals the complete saved prefix even during a source outage. Allow time for source lag and backpressure, preparation, the Publisher queue, archiving, L1 submission and inclusion, retries, proving, acceptance and relay. Choose the limit within the smaller remaining settlement and withdrawal budget.
 

@@ -243,6 +243,30 @@ func TestPublisherRanges(t *testing.T) {
 		t.Cleanup(func() { monitor.Close() })
 		return monitor
 	}
+	checkPendingStatus := func(t *testing.T, f fixture, monitor *telemetry.Worker, result error, want *batchTimes) {
+		t.Helper()
+		f.check(f.a.publishStatus(monitor, result))
+		status, err := jsonfile.Read[struct {
+			Task struct {
+				Progress struct {
+					Known         bool
+					OldestPending json.RawMessage
+				}
+			}
+		}](filepath.Join(f.root, "worker.json"))
+		f.check(err)
+		p := status.Task.Progress
+		if !p.Known || (p.OldestPending == nil) != (want == nil) {
+			t.Fatalf("unexpected publication progress, known=%t OldestPending=%s", p.Known, p.OldestPending)
+		}
+		if want != nil {
+			var got batchTimes
+			f.check(json.Unmarshal(p.OldestPending, &got))
+			if got != *want {
+				t.Fatalf("OldestPending = %+v, want %+v", got, *want)
+			}
+		}
+	}
 	for _, reason := range []string{"no permit", "balance unavailable", "wrong permission mode", "rotation"} {
 		for _, pending := range []bool{false, true} {
 			t.Run(fmt.Sprintf("observe %s pending=%t", reason, pending), func(t *testing.T) {
@@ -1315,6 +1339,7 @@ func TestPublisherRanges(t *testing.T) {
 			if p := a.progress.OldestPending; a.progress.Batch != ref.ID || p == nil || *p != wantTimes {
 				t.Fatal("missing timing for the first publication gap", p)
 			}
+			checkPendingStatus(t, f, monitor, errPermission, &wantTimes)
 			f.permit.Indexed = true
 			*f.permit.FirstGroup = 1
 			path := filepath.Join(f.root, "permit")
@@ -1622,6 +1647,7 @@ func TestPublisherRanges(t *testing.T) {
 				return
 			}
 			if scenario == "tail" {
+				checkPendingStatus(t, f, monitor, nil, &batchTimes{prepared.CollectionStartedAt, prepared.FinalizationStartedAt, prepared.PreparedAt})
 				// The Builder disappears after exposure but the canonical receipt
 				// must settle the local reservation independently.
 				live.Invalidate()
@@ -1648,6 +1674,7 @@ func TestPublisherRanges(t *testing.T) {
 				if a.progress.Published != ref.End || a.progress.OldestPending != nil || b.broadcasts != 1 {
 					t.Fatal("duplicated covered group")
 				}
+				checkPendingStatus(t, f, monitor, nil, nil)
 				f.check(a.manager.Close())
 				f.open()
 				f.check(a.manager.ConfigurePublication(true))

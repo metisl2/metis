@@ -324,6 +324,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		}
 		defer func() { _ = offline.Close() }()
 		policy.Through, policy.Compress, policy.Opening = 2, true, testda.PublishedOpening
+		policy.ClosedRange = true
 		policy.ReadInstalled = func(_ context.Context, h uint64) ([]byte, error) {
 			if h != 1 {
 				t.Fatalf("read H%d beyond the requested Batch", h)
