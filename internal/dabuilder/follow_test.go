@@ -239,6 +239,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	head := protocol.Head{H: 1, E: el.Number.Uint64(), Time: h.Time, BlockID: common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(root))), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: el.Root}
 	var contradiction atomic.Int32
 	var swapped atomic.Bool
+	var rejectNext atomic.Bool
 	reversed := *rec
 	reversed.SignerKeys = []protocol.SigningKey{rec.SignerKeys[1], rec.SignerKeys[0]}
 	wrongKeys, err := reversed.MarshalSSZ()
@@ -253,6 +254,10 @@ func TestFollowTemporaryOutage(t *testing.T) {
 		}
 		if r.URL.Path == "/committed/0" {
 			_ = json.NewEncoder(w).Encode(struct{ Head protocol.Head }{rec.Open.Parent})
+			return
+		}
+		if r.URL.Path == "/committed/2" && rejectNext.Load() {
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		if r.URL.Path != "/committed/1" {
@@ -291,6 +296,51 @@ func TestFollowTemporaryOutage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	parent, target := rec.Open.Parent, da.SettlementTarget{Instance: common.Hash{4}}
+	t.Run("configured target before next commit", func(t *testing.T) {
+		// An H2 read is a permanent error. Both workers must finish H1 by size.
+		cut, err := da.NewBatchTarget(1, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := da.CollectionPolicy{BatchTarget: cut}
+		store, err := da.OpenArchive(t.TempDir(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+		route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return target, parent, nil }
+		rejectNext.Store(true)
+		defer rejectNext.Store(false)
+		if err := collectWhileCurrent(ctx, store, src, policy, parent, target, parent, route); err != nil {
+			t.Fatal(err)
+		}
+		page, err := store.List(0)
+		if err != nil || len(page.IDs) != 1 {
+			t.Fatal("expected one online Batch", err)
+		}
+		offline, err := da.OpenArchive(t.TempDir(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = offline.Close() }()
+		policy.Through, policy.Compress, policy.Opening = 2, true, testda.PublishedOpening
+		policy.ClosedRange = true
+		policy.ReadInstalled = func(_ context.Context, h uint64) ([]byte, error) {
+			if h != 1 {
+				t.Fatalf("read H%d beyond the requested Batch", h)
+			}
+			return raw, nil
+		}
+		var out bytes.Buffer
+		installed := func(h uint64) (protocol.Head, error) { return []protocol.Head{parent, head}[h], nil }
+		if err := buildRange(t.Context(), &out, offline, schedule, parent, target, policy, installed, true); err != nil {
+			t.Fatal(err)
+		}
+		var p da.Prepared
+		if err := json.Unmarshal(out.Bytes(), &p); err != nil || p.Manifest.EndHeight != 1 || p.ID != page.IDs[0] {
+			t.Fatal("online and offline targets produced different Batches", err)
+		}
+	})
 	t.Run("correct signer keys after restart", func(t *testing.T) {
 		path := t.TempDir()
 		collect := func(want int) error {
@@ -300,7 +350,7 @@ func TestFollowTemporaryOutage(t *testing.T) {
 			}
 			defer func() { _ = store.Close() }()
 			route := func(context.Context) (da.SettlementTarget, protocol.Head, error) { return target, parent, nil }
-			err = collectWhileCurrent(ctx, store, src, 100*time.Millisecond, parent, target, parent, route)
+			err = collectWhileCurrent(ctx, store, src, da.CollectionPolicy{MaxWait: 100 * time.Millisecond}, parent, target, parent, route)
 			page, readErr := store.List(0)
 			if readErr != nil || len(page.IDs) != want {
 				t.Fatalf("unexpected handoff after %v: %v, %v", err, page, readErr)
@@ -522,7 +572,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	}
 	writeRoute(common.Hash{99})
 	var listener strings.Builder
-	if err = RunWorkers(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, &listener, Capacity{}, nil); err == nil || !strings.Contains(err.Error(), "unexpected settlement deployment") || listener.Len() != 0 {
+	if err = RunWorkers(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", "", da.CollectionPolicy{MaxWait: time.Minute}, &listener, Capacity{}, nil); err == nil || !strings.Contains(err.Error(), "unexpected settlement deployment") || listener.Len() != 0 {
 		t.Fatal("served an archive belonging to another deployment", err)
 	}
 	writeRoute(network.Instance)
@@ -532,7 +582,8 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	defer func() { _ = r.Close() }()
 	done := make(chan error, 1)
 	go func() {
-		err := RunWorkers(ctx, dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, w, Capacity{}, nil)
+		// Omitting the limit on restart must preserve H2's saved deadline.
+		err := RunWorkers(ctx, dir, genesis, src.URL, route, "127.0.0.1:0", "", da.CollectionPolicy{}, w, Capacity{}, nil)
 		_ = w.CloseWithError(err)
 		done <- err
 	}()
@@ -594,7 +645,7 @@ func TestFollowServesPreparedDuringStartupOutage(t *testing.T) {
 	var failed *preparedapi.Live
 	reader, writer := io.Pipe()
 	defer func() { _ = reader.Close() }()
-	err = RunWorkers(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", "", time.Minute, writer, Capacity{}, func(ctx context.Context, live *preparedapi.Live) error {
+	err = RunWorkers(t.Context(), dir, genesis, src.URL, route, "127.0.0.1:0", "", da.CollectionPolicy{MaxWait: time.Minute}, writer, Capacity{}, func(ctx context.Context, live *preparedapi.Live) error {
 		failed = live
 		line, e := bufio.NewReader(reader).ReadString('\n')
 		if e != nil {
@@ -689,7 +740,7 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 			defer cancel()
 			live.Progress(page.Cursor)
 			limits := &Capacity{MinFreeBytes: 1, MaxPendingBatches: 1, live: live, dir: t.TempDir()}
-			if !limits.canCollect(b.head, protocol.Head{}, time.Time{}) {
+			if !limits.canCollect(b.head, protocol.Head{}) {
 				t.Fatal("expected room for H2")
 			}
 			if live.Pending() != 0 {
@@ -737,7 +788,7 @@ func TestBacklogAdmissionAfterIdleWait(t *testing.T) {
 			}))
 			defer srv.Close()
 			src := commitSource{capacity: limits, url: srv.URL, schedule: v1Schedule}
-			e := collectWhileCurrent(ctx, a, src, 200*time.Millisecond, b.head, b.start.Target, b.accepted, b.probe)
+			e := collectWhileCurrent(ctx, a, src, da.CollectionPolicy{MaxWait: 200 * time.Millisecond}, b.head, b.start.Target, b.accepted, b.probe)
 			check(t, e)
 			if tc.retryStatus != 0 && calls.Load() != 1 {
 				t.Fatalf("got %d signed reads at capacity, want one", calls.Load())
@@ -777,7 +828,7 @@ func TestCapacityAndGenesis(t *testing.T) {
 	}
 	c.dir = t.TempDir()
 	head := protocol.Head{H: 50}
-	if c.canCollect(head, protocol.Head{H: 20}, time.Now().Add(time.Minute)) || !c.canCollect(head, head, time.Now().Add(time.Minute)) || c.canCollect(head, protocol.Head{}, time.Time{}) {
+	if c.canCollect(head, protocol.Head{H: 20}) || !c.canCollect(head, head) || c.canCollect(head, protocol.Head{}) || c.canCollect(protocol.Head{}, protocol.Head{}) {
 		t.Fatal("only the original active collection may finish at capacity")
 	}
 	if !live.Health().BacklogPaused || live.Health().Ready {
@@ -786,7 +837,7 @@ func TestCapacityAndGenesis(t *testing.T) {
 	cursor.Version, _ = live.Resume(cursor)
 	cursor.After = prev
 	live.Progress(cursor)
-	if !c.canCollect(head, protocol.Head{}, time.Time{}) || live.Health().BacklogPaused || live.Pending() != 1 {
+	if !c.canCollect(head, protocol.Head{}) || live.Health().BacklogPaused || live.Pending() != 1 {
 		t.Fatal(live.Health())
 	}
 	t.Chdir("../..")

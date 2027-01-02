@@ -291,6 +291,12 @@ func expirePending(t *testing.T, a *Archive) collection {
 		t.Fatal("missing durable prefix", err)
 	}
 	active.Deadline = active.First
+	storePending(t, a, active)
+	return active
+}
+
+func storePending(t *testing.T, a *Archive, active collection) {
+	t.Helper()
 	data, err := json.Marshal(active)
 	if err != nil {
 		t.Fatal(err)
@@ -298,7 +304,6 @@ func expirePending(t *testing.T, a *Archive) collection {
 	if err := a.db.Put([]byte(activeKey), data); err != nil {
 		t.Fatal(err)
 	}
-	return active
 }
 
 func TestDeadlineAndPreparedRestart(t *testing.T) {
@@ -931,7 +936,7 @@ func TestSealDisplacedCollectionBeforeSourceRead(t *testing.T) {
 				if err != nil || !ok || p.Manifest.EndHeight != tc.end || p.Manifest.LastBlockID != heads[tc.end].BlockID || !p.CollectionStartedAt.Equal(pending.First) {
 					t.Fatalf("read H%d before freezing the entire durable prefix: %v", h, err)
 				}
-				if compress, err := a.repairCompression(p.ID); err != nil || !compress {
+				if encoding, err := a.repairEncoding(p.ID); err != nil || !encoding.Compress {
 					t.Fatal("lost original compression preference", err)
 				}
 				if h == 1 || tc.resume == 1 {
@@ -1190,13 +1195,15 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 		name   string
 		prefix byte
 		kind   ProverInputKind
+		target BatchTarget
 	}{
-		{"Blob", 'b', 0},
-		{"compression preference", 'c', 0},
-		{"Published opening", 'P', 0},
-		{"replay", 'o', ReplayInput},
-		{"Sidecar", 'o', SignatureInput},
-		{"Signer Keys", 'o', SignerKeysInput},
+		{name: "Blob", prefix: 'b'},
+		{name: "compression preference", prefix: 'c'},
+		{name: "batch target", prefix: 'c', target: BatchTarget{Blobs: 256, MinLastBlobBytes: 65_024}},
+		{name: "Published opening", prefix: 'P'},
+		{name: "replay", prefix: 'o', kind: ReplayInput},
+		{name: "Sidecar", prefix: 'o', kind: SignatureInput},
+		{name: "Signer Keys", prefix: 'o', kind: SignerKeysInput},
 	} {
 		for _, damage := range []string{"missing", "corrupt"} {
 			t.Run(damage+" "+tc.name, func(t *testing.T) {
@@ -1207,7 +1214,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 				}
 				failure := errors.New("freeze sync interrupted")
 				a.db = failPreparedSync{a.db, []byte(sealingKey), failure}
-				policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute, Compress: tc.prefix == 'c'}
+				policy := CollectionPolicy{Opening: testda.PublishedOpening, Through: 2, MaxWait: time.Minute, Compress: tc.prefix == 'c', BatchTarget: tc.target}
 				_, err = a.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 				if !errors.Is(err, failure) {
 					t.Fatal("missing freeze interruption", err)
@@ -1294,7 +1301,7 @@ func TestPreparedHandoffAfterInterruptedSync(t *testing.T) {
 					if err := repaired.db.Delete(binary.BigEndian.AppendUint32(objectKey('b', intent.ID), 0)); err != nil {
 						t.Fatal(err)
 					}
-					policy.Compress = false
+					policy.Compress, policy.BatchTarget = false, BatchTarget{}
 					got, err := repaired.Collect(t.Context(), heads[0], intent.Target, v1Schedule, policy, func(_ context.Context, h uint64) ([]byte, error) { return raw[h], nil })
 					if err != nil || got.ID != intent.ID {
 						t.Fatal("could not repair with the restored preference", err)
@@ -1399,7 +1406,10 @@ func TestPreparedDuplicateCompressionPreference(t *testing.T) {
 	}
 	// Exercise the freeze boundary directly. A compressor falling back to
 	// NONE can offer the same bytes with a different local preference.
-	active := collection{Parent: heads[0], Target: SettlementTarget{ChainID: "other"}, Compress: true}
+	active := collection{
+		Parent: heads[0], Target: SettlementTarget{ChainID: "other"},
+		Compress: true, BatchTarget: BatchTarget{Blobs: 1, MinLastBlobBytes: 1},
+	}
 	active.Opening, err = testda.PublishedOpening(t.Context(), active.Parent)
 	if err != nil {
 		t.Fatal(err)
@@ -1411,8 +1421,8 @@ func TestPreparedDuplicateCompressionPreference(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(again, first) {
 		t.Fatal("duplicate changed original metadata", err)
 	}
-	if compress, err := a.repairCompression(first.ID); err != nil || compress {
-		t.Fatal("duplicate replaced the original NONE preference", err)
+	if encoding, err := a.repairEncoding(first.ID); err != nil || encoding != (batchEncoding{}) {
+		t.Fatal("duplicate replaced the original NONE preference or batch target", err)
 	}
 }
 
@@ -1526,6 +1536,17 @@ func TestSoftTargetAtSegmentLimit(t *testing.T) {
 	next, err := a.Collect(t.Context(), heads[2], SettlementTarget{}, v1Schedule, policy, load)
 	if err != nil || next.Manifest.StartHeight != 3 || next.Manifest.EndHeight != 3 || next.Manifest.ParentBlockID != first.Manifest.LastBlockID {
 		t.Fatal("next Batch did not resume at H3", err)
+	}
+	// The same forced Segment seal must leave the Batch open for a larger target.
+	other, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	policy.BatchTarget = BatchTarget{Blobs: 7, MinLastBlobBytes: 1}
+	whole, err := other.Collect(t.Context(), heads[0], SettlementTarget{}, v1Schedule, policy, load)
+	if err != nil || whole.Manifest.StartHeight != 1 || whole.Manifest.EndHeight != 3 {
+		t.Fatal("forced Segment seal ignored the seven-Blob target", err)
 	}
 }
 
@@ -2381,7 +2402,7 @@ func TestPreparedInputBatchBinding(t *testing.T) {
 	// All three pins now agree with each other. The restart check must
 	// still bind their canonical replay to the intended Manifest.
 	a.handoff.Lock()
-	err = a.checkStoredFreeze(p, nil, policy.Compress)
+	err = a.checkStoredFreeze(p, nil, batchEncoding{Compress: policy.Compress})
 	a.handoff.Unlock()
 	if !errors.Is(err, errUnusableArtifact) {
 		t.Fatal("freeze readback accepted another Batch's complete H1 inputs", err)

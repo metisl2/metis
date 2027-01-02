@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/internal/cli"
 	"github.com/metisl2/metis/internal/dabuilder"
 	"github.com/metisl2/metis/internal/dapublisher"
@@ -15,10 +18,51 @@ import (
 )
 
 type runConfig struct {
-	Node, Archive, Listen, ProverTokenFile, Duration string
-	MinFreeBytes                                     uint64
-	MaxPendingBatches                                int
-	Publisher                                        struct{ Config, Permission string }
+	Node, Archive, Listen, ProverTokenFile string
+	MaxCollectDuration                     json.RawMessage
+	TargetBatchBlobs                       json.RawMessage
+	MinLastBlobFillPercent                 json.RawMessage
+	MinFreeBytes                           uint64
+	MaxPendingBatches                      int
+	Publisher                              struct{ Config, Permission string }
+}
+
+// Only omission selects a default. Decoding directly into a pointer would
+// let an explicit null silently disable the collection deadline.
+func readCollectionSetting[T string | int | float64](name string, raw json.RawMessage, dst *T) error {
+	if raw == nil {
+		return nil
+	}
+	if string(raw) == "null" {
+		return fmt.Errorf("%s cannot be null", name)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+func (c runConfig) collectionPolicy() (da.CollectionPolicy, error) {
+	var wait time.Duration
+	if c.MaxCollectDuration != nil {
+		var duration string
+		if err := readCollectionSetting("MaxCollectDuration", c.MaxCollectDuration, &duration); err != nil {
+			return da.CollectionPolicy{}, err
+		}
+		var err error
+		wait, err = time.ParseDuration(duration)
+		if err != nil {
+			return da.CollectionPolicy{}, fmt.Errorf("MaxCollectDuration: %w", err)
+		}
+	}
+	blobs, fill := da.DefaultTargetBatchBlobs, da.DefaultMinLastBlobFillPercent
+	if err := readCollectionSetting("TargetBatchBlobs", c.TargetBatchBlobs, &blobs); err != nil {
+		return da.CollectionPolicy{}, err
+	}
+	if err := readCollectionSetting("MinLastBlobFillPercent", c.MinLastBlobFillPercent, &fill); err != nil {
+		return da.CollectionPolicy{}, err
+	}
+	return collectionPolicy(wait, c.MaxCollectDuration != nil, blobs, fill)
 }
 
 func runCommand() *cobra.Command {
@@ -30,7 +74,7 @@ func runCommand() *cobra.Command {
 		if e != nil {
 			return e
 		}
-		d, e := time.ParseDuration(c.Duration)
+		policy, e := c.collectionPolicy()
 		if e != nil {
 			return e
 		}
@@ -44,7 +88,7 @@ func runCommand() *cobra.Command {
 		if !account.Indexed {
 			return errors.New("run requires Indexed account")
 		}
-		return dabuilder.RunWorkers(cmd.Context(), c.Archive, account.Network, c.Node, account.Route, c.Listen, c.ProverTokenFile, d, cmd.OutOrStdout(), dabuilder.Capacity{MinFreeBytes: c.MinFreeBytes, MaxPendingBatches: c.MaxPendingBatches}, func(ctx context.Context, live *prepared.Live) error {
+		return dabuilder.RunWorkers(cmd.Context(), c.Archive, account.Network, c.Node, account.Route, c.Listen, c.ProverTokenFile, policy, cmd.OutOrStdout(), dabuilder.Capacity{MinFreeBytes: c.MinFreeBytes, MaxPendingBatches: c.MaxPendingBatches}, func(ctx context.Context, live *prepared.Live) error {
 			return dapublisher.RunLocal(ctx, account, c.Publisher.Permission, live)
 		})
 	})

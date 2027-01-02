@@ -29,7 +29,17 @@ func ServeOnline(ctx context.Context, a *da.Archive, addr, proverTokenFile strin
 	}
 	if live != nil {
 		mux.HandleFunc("GET /batches/selected", live.serve)
-		mux.HandleFunc("GET /builder/status", func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(live.Health()) })
+		mux.HandleFunc("GET /builder/status", func(w http.ResponseWriter, _ *http.Request) {
+			active, err := a.ActiveCollection()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(struct {
+				Health
+				Collection *da.CollectionStatus `json:",omitempty"`
+			}{live.Health(), active})
+		})
 	}
 	if err := registerProverInputs(mux, a, proverTokenFile); err != nil {
 		return err

@@ -16,20 +16,68 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-// The Builder targets six Blobs independently of how the Publisher groups transactions.
+// Builder defaults are independent of the Publisher's transaction groups.
 const (
-	targetBatchBlobs  = 6
-	maxTailWasteBytes = BlobCapacity / 8
+	DefaultTargetBatchBlobs       = 6
+	DefaultMinLastBlobFillPercent = 87.5
 )
+
+// BatchTarget is a local packing preference. The zero value preserves the
+// original packing of archives that store only the compression byte.
+// Keep the byte threshold integral for estimation, exact cuts and repair.
+type BatchTarget struct {
+	Blobs            int
+	MinLastBlobBytes int
+}
+
+func NewBatchTarget(blobs int, minLastBlobFillPercent float64) (BatchTarget, error) {
+	if blobs < 1 || blobs > MaxBatchBlobs {
+		return BatchTarget{}, fmt.Errorf("TargetBatchBlobs must be between 1 and %d", MaxBatchBlobs)
+	}
+	if math.IsNaN(minLastBlobFillPercent) || minLastBlobFillPercent < 0 || minLastBlobFillPercent > 100 {
+		return BatchTarget{}, errors.New("MinLastBlobFillPercent must be between 0 and 100")
+	}
+	return targetForFill(blobs, minLastBlobFillPercent), nil
+}
+
+func targetForFill(blobs int, percent float64) BatchTarget {
+	// Even a zero fill requirement must occupy the requested Blob.
+	minBytes := max(1, int(math.Ceil(BlobCapacity*percent/100)))
+	return BatchTarget{Blobs: blobs, MinLastBlobBytes: minBytes}
+}
+
+func (t BatchTarget) valid() bool {
+	return t == (BatchTarget{}) || t.Blobs >= 1 && t.Blobs <= MaxBatchBlobs &&
+		t.MinLastBlobBytes >= 1 && t.MinLastBlobBytes <= BlobCapacity
+}
+
+func (t BatchTarget) effective() BatchTarget {
+	if t == (BatchTarget{}) {
+		// Changing the CLI defaults must never change repair of a frozen Batch.
+		return targetForFill(6, 87.5)
+	}
+	return t
+}
+
+// Both settings affect Segment boundaries and therefore the frozen bytes.
+type batchEncoding struct {
+	Compress    bool
+	BatchTarget BatchTarget
+}
 
 type CollectionPolicy struct {
 	// Opening authenticates the Published root at the selected Batch boundary.
 	Opening func(context.Context, protocol.Head) (genesis.PublishedOpening, error)
 	// Anchor supplies the installed UPDATE preimage. nil, nil means unavailable.
-	Anchor   func(context.Context, uint64, common.Hash) ([]byte, error)
-	Through  uint64
-	MaxWait  time.Duration
-	Compress bool
+	Anchor  func(context.Context, uint64, common.Hash) ([]byte, error)
+	Through uint64
+	// ClosedRange uses ReadInstalled exclusively. Set it only after
+	// verifying Through is installed on a closed node.
+	ClosedRange bool
+	// MaxWait is measured from first admission. Zero disables time-based sealing.
+	MaxWait     time.Duration
+	Compress    bool
+	BatchTarget BatchTarget
 	// Recheck capacity after the opening and UPDATE reads, immediately
 	// before admission. Replaying the durable prefix needs no new space.
 	CheckCapacity func(ctx context.Context, first bool) error
@@ -39,6 +87,7 @@ type CollectionPolicy struct {
 }
 
 type batchStream struct {
+	target                   BatchTarget
 	published                common.Hash
 	keys                     PublicKeyDictionary
 	keyBytes                 int
@@ -72,13 +121,15 @@ type admission struct {
 	time      uint64
 }
 type collection struct {
+	batchEncoding
 	Opening  genesis.PublishedOpening
 	Parent   protocol.Head
 	Target   SettlementTarget
 	First    time.Time
 	Deadline time.Time
 	End      uint64
-	Compress bool
+	// The last durable admission identifies the source even without a deadline.
+	Online bool
 	// Set only when sealing locally without a fresh source probe.
 	keepSelection bool
 }
@@ -86,18 +137,27 @@ type collection struct {
 func recordKey(h uint64) []byte { return binary.BigEndian.AppendUint64([]byte{'r'}, h) }
 
 func (policy CollectionPolicy) validate(parent protocol.Head) error {
-	if policy.Through <= parent.H || policy.MaxWait <= 0 {
+	if policy.Through <= parent.H || policy.MaxWait < 0 {
 		return errors.New("invalid collection range or duration")
+	}
+	if policy.ClosedRange && (policy.ReadInstalled == nil || policy.Through == math.MaxUint64) {
+		return errors.New("closed collection requires a finite installed range")
+	}
+	if !policy.BatchTarget.valid() {
+		return errors.New("invalid batch target")
 	}
 	return nil
 }
 
 // Collect receives only jointly installed records. load must honor context cancellation;
-// when caught up it may wait for the next commit until the collection deadline.
+// when caught up it may wait for the next commit until cancellation or an optional deadline.
 // through provides an explicit operational sealing boundary.
 func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
 	if err := policy.validate(parent); err != nil {
 		return Prepared{}, err
+	}
+	if policy.ClosedRange {
+		load = policy.ReadInstalled
 	}
 	a.writer.Lock()
 	defer a.writer.Unlock()
@@ -109,6 +169,11 @@ func (a *Archive) Collect(ctx context.Context, parent protocol.Head, target Sett
 		return Prepared{}, err
 	}
 	if !active.First.IsZero() {
+		if active.untimedOffline() && !policy.ClosedRange {
+			// A closed-range build was interrupted. Finish its durable
+			// prefix before allowing a read that can wait for new input.
+			policy.Through = active.End
+		}
 		return a.collectActive(ctx, active, schedule, policy, load)
 	}
 	if p, ok, err := a.reusable(ctx, parent, taskSlot(parent.H+1, target), math.MaxUint64, schedule, policy, load); err != nil || ok {
@@ -143,7 +208,10 @@ func (a *Archive) reuseSelected(p Prepared, target SettlementTarget, through uin
 }
 
 func (a *Archive) resumeCollection(ctx context.Context, parent protocol.Head, target SettlementTarget, schedule protocol.Schedule, policy CollectionPolicy) (collection, error) {
-	active := collection{Parent: parent, Target: target, End: parent.H, Compress: policy.Compress}
+	active := collection{
+		Parent: parent, Target: target, End: parent.H,
+		Compress: policy.Compress, BatchTarget: policy.BatchTarget,
+	}
 	previous, err := a.pendingCollection()
 	if err != nil || previous.First.IsZero() {
 		return active, err
@@ -177,7 +245,7 @@ func (a *Archive) sealPending(ctx context.Context, pending collection, schedule 
 }
 
 func (a *Archive) collectActive(ctx context.Context, active collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) (Prepared, error) {
-	batch := batchStream{previous: replayLink{parent: active.Parent}}
+	batch := batchStream{previous: replayLink{parent: active.Parent}, target: active.BatchTarget}
 	if err := batch.collect(ctx, a, &active, schedule, policy, load); err != nil {
 		return Prepared{}, err
 	}
@@ -257,11 +325,43 @@ func (a *Archive) pendingCollection() (collection, error) {
 	if err == nil {
 		err = json.Unmarshal(raw, &pending)
 	}
+	if err == nil && !pending.BatchTarget.valid() {
+		return collection{}, errors.New("invalid pending batch target")
+	}
 	return pending, err
 }
 
-// SealExpiredCollection seals expired durable input locally. An outstanding deadline
-// bounds source and settlement checks before the collector can accept new input.
+// CollectionStatus exposes only local timing and heights, never the pending
+// Record, its opening or a publication candidate.
+type CollectionStatus struct {
+	StartHeight, EndHeight uint64
+	CollectionStartedAt    time.Time
+	Deadline               time.Time `json:",omitzero"`
+}
+
+// ActiveCollection can be read while the writer waits for another Record.
+func (a *Archive) ActiveCollection() (*CollectionStatus, error) {
+	a.handoff.RLock()
+	defer a.handoff.RUnlock()
+	if a.handoffErr != nil {
+		return nil, a.handoffErr
+	}
+	p, err := a.pendingCollection()
+	if err != nil || p.First.IsZero() {
+		return nil, err
+	}
+	return &CollectionStatus{
+		StartHeight: p.Parent.H + 1, EndHeight: p.End,
+		CollectionStartedAt: p.First.UTC(), Deadline: p.Deadline.UTC(),
+	}, nil
+}
+
+func (active collection) untimedOffline() bool {
+	return !active.Online && active.Deadline.IsZero()
+}
+
+// SealExpiredCollection runs before online probes. A nonzero parent
+// identifies an open collection even when its deadline is zero.
 func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.Schedule) (time.Time, protocol.Head, error) {
 	a.writer.Lock()
 	defer a.writer.Unlock()
@@ -272,7 +372,7 @@ func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.S
 	if err != nil || pending.First.IsZero() {
 		return time.Time{}, protocol.Head{}, err
 	}
-	if !pending.expired() {
+	if !pending.untimedOffline() && !pending.expired() {
 		return pending.Deadline, pending.Parent, nil
 	}
 	return time.Time{}, protocol.Head{}, a.sealPending(ctx, pending, schedule)
@@ -280,7 +380,7 @@ func (a *Archive) SealExpiredCollection(ctx context.Context, schedule protocol.S
 
 func (active collection) expired() bool {
 	now := time.Now()
-	return !active.First.IsZero() && (now.Before(active.First) || !now.Before(active.Deadline))
+	return !active.Deadline.IsZero() && (now.Before(active.First) || !now.Before(active.Deadline))
 }
 
 // Resolve the batch boundary and conditional preimage from the durable
@@ -337,7 +437,7 @@ func (active *collection) next(ctx context.Context, a *Archive, batch *batchStre
 	if h <= active.End {
 		raw, err = a.db.Get(recordKey(h))
 	} else {
-		if !active.First.IsZero() {
+		if !active.Deadline.IsZero() {
 			if active.expired() {
 				return nil, nil, nil
 			}
@@ -369,7 +469,9 @@ func (active *collection) next(ctx context.Context, a *Archive, batch *batchStre
 func (active *collection) accept(a *Archive, h uint64, raw, anchor []byte, wait time.Duration) error {
 	if active.First.IsZero() {
 		active.First = time.Now()
-		active.Deadline = active.First.Add(wait)
+		if wait > 0 {
+			active.Deadline = active.First.Add(wait)
+		}
 	}
 	active.End = h
 	b, err := json.Marshal(active)
@@ -417,8 +519,12 @@ func (b *batchStream) acceptsVersion(c protocol.BuildContext, schedule protocol.
 	return true, nil
 }
 
-func (b *batchStream) reserveSegment(reserved, size int, recorded bool) (bool, error) {
-	if reserved+b.total+size > MaxBatchBytes {
+func (b *batchStream) remainingExpandedBytes() int {
+	return MaxBatchBytes - emptyCarrierOverhead - b.keyBytes - b.total
+}
+
+func (b *batchStream) reserveSegment(size, addedKeyBytes int, recorded bool) (bool, error) {
+	if size+addedKeyBytes > b.remainingExpandedBytes() {
 		return false, nil
 	}
 	if b.segment.count > 0 && b.segmentExpanded+size > MaxSegmentBytes {
@@ -476,8 +582,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if err != nil {
 		return nil, err
 	}
-	reserved := emptyCarrierOverhead + b.keyBytes + sizeDelta
-	if ok, err := b.reserveSegment(reserved, size, recorded); err != nil || !ok {
+	if ok, err := b.reserveSegment(size, sizeDelta, recorded); err != nil || !ok {
 		return nil, err
 	}
 	previous := b.previous.kind
@@ -486,6 +591,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	}
 	compact := appendCompact(make([]byte, 0, size), &inputs, previous)
 	q := b.segment.raw.Len() + segmentRecordExtentBytes + len(compact) + anchorBytes
+	reserved := emptyCarrierOverhead + b.keyBytes + sizeDelta
 	if q > MaxSegmentBytes || reserved+len(b.stream)+segmentHeaderSize+q > MaxBatchBytes {
 		return nil, errors.New("compact NONE reservation exceeds capacity")
 	}
@@ -544,9 +650,12 @@ func (b *batchStream) seal() error {
 	b.segmentExpanded = 0
 	return nil
 }
+
 func (b *batchStream) checkTarget(compress bool) (bool, error) {
 	carrierBytes := len(b.stream) + emptyCarrierOverhead + b.keyBytes
-	nextBoundary := max(targetBatchBlobs, carrierBytes/BlobCapacity+1) * BlobCapacity
+	// After an overshoot, fill the current last Blob before checking again.
+	target := b.target.effective()
+	threshold := max(target.Blobs-1, carrierBytes/BlobCapacity)*BlobCapacity + target.MinLastBlobBytes
 	estimate := b.segment.raw.Len()
 	if compress {
 		// The single-threaded streaming encoder emits complete Zstd blocks.
@@ -572,7 +681,7 @@ func (b *batchStream) checkTarget(compress bool) (bool, error) {
 		}
 		estimate = min(estimate, emitted+int(int64(pending)*int64(ratioEncoded)/int64(ratioRaw))+overhead)
 	}
-	if carrierBytes+segmentHeaderSize+estimate < nextBoundary-maxTailWasteBytes {
+	if carrierBytes+segmentHeaderSize+estimate < threshold {
 		return false, nil
 	}
 	if err := b.seal(); err != nil {
@@ -583,11 +692,12 @@ func (b *batchStream) checkTarget(compress bool) (bool, error) {
 
 // atSoftTarget considers only sealed Segments and their dictionary.
 func (b *batchStream) atSoftTarget() bool {
+	target := b.target.effective()
 	sealedBytes := len(b.stream) + emptyCarrierOverhead + b.keyBytes
 	tail := sealedBytes % BlobCapacity
 	// An overestimate can seal an earlier, well-filled Blob.
 	blobs := (sealedBytes + BlobCapacity - 1) / BlobCapacity
-	return blobs >= targetBatchBlobs && (tail == 0 || tail >= BlobCapacity-maxTailWasteBytes)
+	return blobs >= target.Blobs && (tail == 0 || tail >= target.MinLastBlobBytes)
 }
 
 func (batch *batchStream) collect(ctx context.Context, a *Archive, active *collection, schedule protocol.Schedule, policy CollectionPolicy, load func(context.Context, uint64) ([]byte, error)) error {
@@ -607,6 +717,7 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 			return err
 		}
 		if !recorded {
+			active.Online = !policy.ClosedRange
 			err = active.accept(a, h, raw, encoded.anchor, policy.MaxWait)
 		}
 		if err != nil {
@@ -614,7 +725,9 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 		}
 		// A different segment layout on restart can hit the soft target
 		// earlier. Always include the complete durable prefix before freezing.
-		if h >= active.End && (full || h >= policy.Through) {
+		// Once even the smallest entry cannot fit, never wait for a
+		// successor just to reject it, including after a restart.
+		if h >= active.End && (full || h >= policy.Through || batch.remainingExpandedBytes() < minExpandedEntryBytes) {
 			break
 		}
 	}

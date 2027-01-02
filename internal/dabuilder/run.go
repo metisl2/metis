@@ -184,17 +184,16 @@ type Capacity struct {
 	live              *prepared.Live
 }
 
-// An outstanding deadline belongs only to the original collection. After
-// reparenting, resumeCollection may start a different Batch.
-func (c *Capacity) canCollect(head, parent protocol.Head, deadline time.Time) bool {
-	if !deadline.IsZero() && parent == head {
+// Only a durable prefix on this parent already holds a backlog slot.
+func (c *Capacity) canCollect(head, parent protocol.Head) bool {
+	if parent != (protocol.Head{}) && parent == head {
 		return true
 	}
 	return c.canStart()
 }
 
 // A new Batch needs a backlog slot. A durable prefix already holds its
-// slot and can wait for disk space until its original deadline.
+// slot and can wait for disk space subject to any original deadline.
 func (c *Capacity) beforeRecord(ctx context.Context, first bool) error {
 	if c == nil {
 		return context.Cause(ctx)
@@ -238,9 +237,9 @@ func (c *Capacity) space() bool {
 	return ok
 }
 
-func RunWorkers(parent context.Context, dir, source, node, route, addr, proverTokenFile string, duration time.Duration, output io.Writer, limits Capacity, publish func(context.Context, *prepared.Live) error) (result error) {
-	if duration <= 0 {
-		return errors.New("positive duration required")
+func RunWorkers(parent context.Context, dir, source, node, route, addr, proverTokenFile string, policy da.CollectionPolicy, output io.Writer, limits Capacity, publish func(context.Context, *prepared.Live) error) (result error) {
+	if policy.MaxWait < 0 {
+		return errors.New("MaxCollectDuration cannot be negative")
 	}
 	limits.dir = dir
 	if dir == "" || node == "" {
@@ -292,7 +291,7 @@ func RunWorkers(parent context.Context, dir, source, node, route, addr, proverTo
 	}
 	start("Builder", func() error {
 		defer live.Invalidate()
-		return src.followCollections(ctx, a, img, duration, route, live)
+		return src.followCollections(ctx, a, img, policy, route, live)
 	})
 	return workers.Wait()
 }
@@ -404,7 +403,7 @@ func (b *buildCursor) probe(ctx context.Context) (da.SettlementTarget, protocol.
 	return da.SettlementTarget{}, protocol.Head{}, err
 }
 
-func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img *genesis.Image, duration time.Duration, route string, live *prepared.Live) error {
+func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img *genesis.Image, policy da.CollectionPolicy, route string, live *prepared.Live) error {
 	b := buildCursor{installed: s.installedHead, schedule: s.schedule, archive: a, live: live, route: func(check context.Context) (prepared.Cursor, protocol.Head, error) {
 		if err := s.verifyGenesis(check, img); err != nil {
 			return prepared.Cursor{}, protocol.Head{}, err
@@ -421,7 +420,7 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 			}
 		}
 		if err == nil {
-			if !s.capacity.canCollect(b.head, parent, deadline) {
+			if !s.capacity.canCollect(b.head, parent) {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -429,7 +428,7 @@ func (s commitSource) followCollections(ctx context.Context, a *da.Archive, img 
 					continue
 				}
 			}
-			err = collectWhileCurrent(ctx, a, s, duration, b.head, b.start.Target, b.accepted, b.probe)
+			err = collectWhileCurrent(ctx, a, s, policy, b.head, b.start.Target, b.accepted, b.probe)
 		}
 		if errors.Is(err, syscall.ENOSPC) {
 			log.Printf("Builder archive full: %v", err)
@@ -470,7 +469,7 @@ func probeCollection(ctx context.Context, deadline time.Time, probe func(context
 	return err == nil, err
 }
 
-func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, duration time.Duration, head protocol.Head, target da.SettlementTarget, accepted protocol.Head, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error)) error {
+func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, policy da.CollectionPolicy, head protocol.Head, target da.SettlementTarget, accepted protocol.Head, routeHead func(context.Context) (da.SettlementTarget, protocol.Head, error)) error {
 	// A changed parent invalidates the collecting path even while the
 	// source is idle. Stable views leave its original timer running.
 	collecting, stop := context.WithCancelCause(ctx)
@@ -479,18 +478,16 @@ func collectWhileCurrent(ctx context.Context, a *da.Archive, src commitSource, d
 	poll := time.NewTicker(pollInterval)
 	defer poll.Stop()
 	go watchParent(collecting, stop, watched, changed, target, accepted, routeHead, poll.C)
-	probe := func(ctx context.Context, height uint64) ([]byte, error) {
+	policy.ReadInstalled = func(ctx context.Context, height uint64) ([]byte, error) {
 		_, raw, err := src.read(ctx, height)
 		if prepared.TemporarilyUnavailable(err) {
 			return nil, nil
 		}
 		return raw, err
 	}
-	policy := da.CollectionPolicy{
-		Opening: src.opening, Anchor: src.anchor, ReadInstalled: probe,
-		Through: math.MaxUint64, MaxWait: duration, Compress: true,
-		CheckCapacity: src.capacity.beforeRecord,
-	}
+	policy.Through, policy.Compress = math.MaxUint64, true
+	policy.Opening, policy.Anchor = src.opening, src.anchor
+	policy.CheckCapacity = src.capacity.beforeRecord
 	load := func(ctx context.Context, height uint64) ([]byte, error) {
 		return src.next(ctx, height, height == head.H+1)
 	}

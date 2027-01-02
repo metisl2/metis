@@ -14,15 +14,9 @@ import (
 
 const MaxSettlementBatches = 64
 
-// Every height consumes at least the empty ReplayRecord SSZ plus its extent
-// in the uncompressed Batch budget. This also bounds peer-supplied spans.
-var maxBatchHeights = func() uint64 {
-	size, err := protocol.SizeSSZ(&protocol.ReplayRecord{ResultBody: protocol.ValidatorBuild{}.Body()})
-	if err != nil {
-		panic(err)
-	}
-	return uint64((MaxBatchBytes - emptyCarrierOverhead) / (segmentRecordExtentBytes + size))
-}()
+// Bound peer-supplied spans using the empty Validator SSZ prefix, before
+// charging any candidate bytes, as specified for Manifest admission.
+var maxBatchHeights = uint64((MaxBatchBytes - emptyCarrierOverhead) / (segmentRecordExtentBytes + validatorOffset))
 
 // batchesTag is BATCHES_TAG of the settlement contract.
 var batchesTag = crypto.Keccak256Hash([]byte("METIS_BATCHES_V2"))

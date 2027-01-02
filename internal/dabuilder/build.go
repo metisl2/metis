@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"time"
 
 	"github.com/metisl2/metis/da"
 	"github.com/metisl2/metis/genesis"
@@ -16,8 +15,8 @@ import (
 	"github.com/metisl2/metis/protocol"
 )
 
-func Build(ctx context.Context, out io.Writer, db, dir, source, settlement string, through uint64, duration time.Duration, compress, next bool) error {
-	if db == "" || dir == "" || through == 0 {
+func Build(ctx context.Context, out io.Writer, db, dir, source, settlement string, policy da.CollectionPolicy, next bool) error {
+	if db == "" || dir == "" || policy.Through == 0 {
 		return errors.New("archive, datadir and through required")
 	}
 	img, err := genesis.BuildApproved(source, "contracts/out")
@@ -35,11 +34,12 @@ func Build(ctx context.Context, out io.Writer, db, dir, source, settlement strin
 		if err != nil {
 			return err
 		}
-		if through > records.Head().H {
+		if policy.Through > records.Head().H {
 			return errors.New("requested range is not committed")
 		}
-		readInstalled := func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
-		policy := da.CollectionPolicy{Opening: records.PublishedOpening, Anchor: records.PublicationAnchor, Through: through, MaxWait: duration, Compress: compress, ReadInstalled: readInstalled}
+		policy.ClosedRange = true
+		policy.Opening, policy.Anchor = records.PublishedOpening, records.PublicationAnchor
+		policy.ReadInstalled = func(_ context.Context, h uint64) ([]byte, error) { return records.InstalledRecord(h) }
 		return buildRange(ctx, out, a, schedule, anchor, cursor.Target, policy, records.InstalledHeadAt, next)
 	})
 }

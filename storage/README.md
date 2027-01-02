@@ -133,10 +133,10 @@ This local cache is trusted after verification. It cannot supply an external pro
 | Key Bytes | Value Encoding and Use | Source Code |
 | --- | --- | --- |
 | `"deployment"` | The 32-byte Metis NetworkInstanceID shared by all tasks in this archive. | [Archive](../da/archive.go) |
-| `"active"` | `JSON(collection)`, containing the parent, target, end height, start time, deadline and compression settings for recovery after interruption. | [Collect](../da/collect.go) |
+| `"active"` | `JSON(collection)`, containing the parent, target, end height, first admission time, deadline, compression preference and `BatchTarget`. A zero deadline disables time-based sealing. `Online` identifies the source of the last durable admission. Online recovery continues an untimed online prefix and seals an untimed offline prefix before probing the source. The target records the occupied Blob count and minimum tail bytes for this collection. | [Collect](../da/collect.go) |
 | `"r" + BE64(H)` | Original signed Record being collected. Synced with `active` and cleared after publishing the prepared job. | [Collect](../da/collect.go) / [Archive](../da/archive.go) |
-| `"c" + batchID` | One byte recording the original Builder compression preference. `0` forces NONE and `1` allows Zstd. NONE can still win on size. Keep this value across duplicate freezes and use it for exact repair. | [Archive](../da/archive.go) |
-| `"sealing"` | `JSON(pendingFreeze)`, containing the Prepared Batch, target, `Compress` and `KeepSelection`. `Compress` must match the stored original preference. `KeepSelection` preserves the previous target-specific task while retaining custody of the locally sealed replacement. | [Archive](../da/archive.go) |
+| `"c" + batchID` | One compression byte (`0` forces NONE and `1` allows Zstd), followed for an explicit target by `BE16(Blobs) + BE32(MinLastBlobBytes)`. The compression byte alone selects six Blobs and 113,792 tail bytes. Keep the original settings across duplicate freezes and use them for exact repair. | [Archive](../da/archive.go) |
+| `"sealing"` | `JSON(pendingFreeze)`, containing the Prepared Batch, target, `Compress`, `BatchTarget` and `KeepSelection`. Both encoding settings must match the stored originals. `KeepSelection` preserves the previous target-specific task while retaining custody of the locally sealed replacement. | [Archive](../da/archive.go) |
 | `"b" + batchID + BE32(blobIndex)` | 131,072 raw Blob bytes, indexed from zero. Written when frozen and read by batch and shard when preparing submission material. | [Archive](../da/archive.go) |
 | `"m" + batchID` | `JSON(Prepared)`, contains the batch metadata for the locally published read API. | [Archive](../da/archive.go) |
 | `"s" + BE64(startH)` | 32-byte `BatchID` of the selected prepared batch for the given starting height. | [Archive](../da/archive.go) |
@@ -145,7 +145,7 @@ This local cache is trusted after verification. It cannot supply an external pro
 | `"sequence"` | `BE64(seq)`, the last allocated local publication sequence number. | [Archive](../da/archive.go) |
 | `"l" + BE64(seq)` | 32-byte `BatchID`. Consumers resume reading pages in local publication order. | [Archive](../da/archive.go) |
 
-Sync the intent, Blobs, compression preference and pinned inputs together. The live writer compares the exact serialized intent and Blob bytes after sync. Writable reopen reads the durable intent and verifies the ordered Blob hashes. Both paths check the preference and pinned inputs before one write publishes metadata, pagination, the general starting point and custody, updates the target selection when allowed and clears the collected Records, `active` and `sealing`. Readback failure stops collection until writable reopen. [Archive Publication](../da/archive.go)
+Sync the intent, Blobs, encoding settings and pinned inputs together. The live writer compares the exact serialized intent and Blob bytes after sync. Writable reopen reads the durable intent and verifies the ordered Blob hashes. Both paths check the encoding settings and pinned inputs before one write publishes metadata, pagination, the general starting point and custody, updates the target selection when allowed and clears the collected Records, `active` and `sealing`. Readback failure stops collection until writable reopen. [Archive Publication](../da/archive.go)
 
 ### DA submission journal
 
