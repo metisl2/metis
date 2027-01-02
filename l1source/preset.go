@@ -3,12 +3,9 @@ package l1source
 import (
 	"encoding/json"
 	"errors"
-	"sync"
 
 	"github.com/ethereum/go-ethereum/beacon/params"
-	"github.com/ethpandaops/eth-beacon-genesis/beaconconfig/presets"
 	dynssz "github.com/pk910/dynamic-ssz"
-	"gopkg.in/yaml.v3"
 )
 
 // Preset is fixed by the trusted network. Archives predating this field used mainnet.
@@ -17,6 +14,13 @@ type Preset string
 const (
 	Mainnet Preset = "mainnet"
 	Minimal Preset = "minimal"
+)
+
+// Both presets use the same SSZ list bound for historical_roots and
+// historical_summaries. The data tree depth excludes the length mix-in.
+const (
+	HistoricalRootsDepth = 24
+	HistoricalRootsLimit = 1 << HistoricalRootsDepth
 )
 
 func (p Preset) Valid() bool { return p == "" || p == Mainnet || p == Minimal }
@@ -60,21 +64,26 @@ func (p *Preset) UnmarshalJSON(raw []byte) error {
 
 var mainnetSSZ = dynssz.NewDynSsz(nil)
 
-var minimalSSZ = sync.OnceValues(func() (*dynssz.DynSsz, error) {
-	raw, err := presets.PresetsFS.ReadFile("minimal.yaml")
-	if err != nil {
-		return nil, err
-	}
-	var values map[string]any
-	if err := yaml.Unmarshal(raw, &values); err != nil {
-		return nil, err
-	}
-	return dynssz.NewDynSsz(values), nil
+// Ethereum consensus-specs v1.7.3, presets/minimal/{phase0,altair,gloas}.yaml.
+// Keep the preset values used by the dynamic SSZ tags on sync committees,
+// Gloas states and signed blocks. Unresolved expressions use mainnet sizes.
+var minimalSSZ = dynssz.NewDynSsz(map[string]any{
+	"SLOTS_PER_EPOCH":               Minimal.SlotsPerEpoch(),
+	"SLOTS_PER_HISTORICAL_ROOT":     Minimal.HistoricalSlots(),
+	"SYNC_COMMITTEE_SIZE":           Minimal.committeeSize(),
+	"MAX_COMMITTEES_PER_SLOT":       4,
+	"EPOCHS_PER_ETH1_VOTING_PERIOD": 4,
+	"EPOCHS_PER_HISTORICAL_VECTOR":  64,
+	"EPOCHS_PER_SLASHINGS_VECTOR":   64,
+	"HISTORICAL_ROOTS_LIMIT":        HistoricalRootsLimit,
+	"MIN_SEED_LOOKAHEAD":            1,
+	"PTC_SIZE":                      16,
 })
 
-func (p Preset) SSZ() (*dynssz.DynSsz, error) {
+// SSZ returns the shared codec for sync committees and Gloas checkpoint data.
+func (p Preset) SSZ() *dynssz.DynSsz {
 	if p == Minimal {
-		return minimalSSZ()
+		return minimalSSZ
 	}
-	return mainnetSSZ, nil
+	return mainnetSSZ
 }
