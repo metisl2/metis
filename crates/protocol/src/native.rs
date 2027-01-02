@@ -516,6 +516,41 @@ impl<'a> NativeParent<'a> {
         )?;
         Ok(&m.identity)
     }
+    /// Begin a transaction trial from the original parent. Every opening
+    /// through E+1 payment selection is mandatory even though none is paid.
+    pub fn begin_transaction_trial(
+        mut self,
+        record: &ReplayInputs,
+        input: &crate::normal::Input,
+        witnesses: Option<&[crate::key_reveal::KeyRevealSidecar]>,
+        hub: [u8; 20],
+    ) -> Result<()> {
+        ensure!(
+            record.body.predicate() == crate::normal::INVALID_TRANSACTION,
+            "unexpected transaction trial"
+        );
+        let context = &record.body.context;
+        let policy = crate::SignaturePolicy::enrollment(context.protocol_version)?;
+        self.resolve_key_reveals(
+            &input.key_reveals,
+            witnesses,
+            None,
+            hub,
+            &policy,
+            record.header.height,
+        )?
+        .map_err(|_| anyhow::anyhow!("earlier invalid key reveal"))?;
+        self.payments(
+            context
+                .parent
+                .e
+                .checked_add(1)
+                .context("execution height overflow")?,
+        )?;
+        ensure!(self.historical.is_empty(), "unused historical member rows");
+        Ok(())
+    }
+
     /// Apply the authenticated outcome using the prefix reproduced by the EVM and the authenticated source plan.
     pub fn apply(
         mut self,
@@ -720,7 +755,9 @@ impl<'a> NativeParent<'a> {
             // rows during the isolated NORMAL pass in the execution verifier.
             if !matches!(
                 r.body.predicate(),
-                crate::normal::INVALID_EXECUTION_HASH | crate::normal::INVALID_EXECUTION_BLOCK_SIZE
+                crate::normal::INVALID_EXECUTION_HASH
+                    | crate::normal::INVALID_EXECUTION_BLOCK_SIZE
+                    | crate::normal::INVALID_TRANSACTION
             ) {
                 ensure!(self.historical.is_empty(), "unused historical member rows");
             }

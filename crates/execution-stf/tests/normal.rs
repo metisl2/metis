@@ -11,7 +11,7 @@ use metis_execution_stf::{Public, normal, replay};
 use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
 use metis_protocol::l1::{Anchor, Authority, Finality, authenticate, decode_authority, successor};
 use metis_protocol::normal::{
-    INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, Input, ReplayRecord,
+    INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, INVALID_TRANSACTION, Input, ReplayRecord,
 };
 use ssz::Decode;
 use std::path::Path;
@@ -814,6 +814,68 @@ fn exported_penalty_shards() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn maximum_transaction_penalty() -> Result<()> {
+    let published = initial_source()?;
+    for index in [0, 64] {
+        let v = execution_vector(&format!("admission-{index}.json.gz"))?;
+        let parent = common_head(&v["Parent"])?;
+        let head = common_head(&v["Head"])?;
+        let record: Bytes = serde_json::from_value(v["Record"].clone())?;
+        let witness: Bytes = serde_json::from_value(v["Witness"].clone())?;
+        let r = ReplayRecord::decode_canonical(&record)?;
+        assert_eq!(r.body.predicate(), INVALID_TRANSACTION);
+        assert_eq!(r.original_input.len(), 8 * 1024 * 1024);
+        assert_eq!(r.body.da_gas_price, v["Price"].as_u64().unwrap());
+        let domain = serde_json::from_value(v["Domain"].clone())?;
+        let ctx = || replay::ReplayContext {
+            schedule: metis_protocol::ReplaySchedule::client(r.header.network_instance_id.into()),
+            chain_id: 761001,
+            execution_genesis: 0,
+            outbox_domain: Some(domain),
+            published: &published,
+            publication_plan: r.body.context.publication_plan.into(),
+            updated_source: Some(r.body.context.publication_plan),
+            projection: None,
+            origin_storage_root: None,
+        };
+        let (signed, block) = replay::verify(&parent, ctx(), &record, &witness, &[], &[])?;
+        assert_eq!(signed, head);
+        assert!(block.is_none());
+        let unsigned =
+            replay::verify_unsigned(&parent, ctx(), r.replay_inputs(), &witness, &[], &[])?;
+        assert_eq!(unsigned.head, head);
+        assert_eq!(head.execution_root, parent.execution_root);
+        assert_eq!(head.execution_hash, parent.execution_hash);
+        assert_eq!(head.e, parent.e);
+        assert!(unsigned.block.is_none());
+        assert_eq!(unsigned.auth_roots.len(), 2);
+        assert_eq!(
+            unsigned.transaction_failure,
+            Some(replay::TransactionFailure {
+                index,
+                reason: "nonce"
+            })
+        );
+        for (header, requests) in [
+            (&[1u8][..], vec![]),
+            (&[][..], vec![Bytes::from_static(&[1])]),
+        ] {
+            let err = replay::verify_unsigned(
+                &parent,
+                ctx(),
+                r.replay_inputs(),
+                &witness,
+                header,
+                &requests,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "unexpected candidate opening");
+        }
+    }
+    Ok(())
+}
+
 fn check_execution_penalty(name: &str, predicate: u8, hash_matches: bool) -> Result<()> {
     use metis_protocol::normal::ReplayInputs;
     use ssz::Encode;
@@ -1516,6 +1578,7 @@ fn request_histories() -> Result<()> {
             _ => (0, false),
         };
         let check_go_auth_roots = expiry_height != 0
+            || name.starts_with("TestInvalidTransaction")
             || cold
             || mixed
             || name == "TestExecutionGovernance"
@@ -1561,6 +1624,12 @@ fn request_histories() -> Result<()> {
                 | "TestKeyRevealFeeLifecycle"
                 | "TestInvalidKeyReveal"
                 | "TestRecommittedBeneficiary"
+                | "TestInvalidTransactionPrefix"
+                | "TestInvalidTransactionFunding"
+                | "TestInvalidTransactionSettlement"
+                | "TestInvalidTransactionAncestor"
+                | "TestInvalidTransactionReveal"
+                | "TestInvalidTransactionFIFO"
         )
         .then(start_batch)
         .transpose()?;
@@ -1687,7 +1756,9 @@ fn request_histories() -> Result<()> {
                 );
                 assert_eq!(range.head(), &parent);
             }
-            if name == "TestBlockHashWitness" && r.header.height == 4 {
+            if (name == "TestBlockHashWitness" && r.header.height == 4)
+                || (name == "TestInvalidTransactionAncestor" && r.header.height == 3)
+            {
                 let mut sections = rlp_list(&witness)?;
                 let mut el = rlp_list(sections[3])?;
                 let headers = rlp_list(el[0])?;
@@ -1724,7 +1795,36 @@ fn request_histories() -> Result<()> {
                     "unexpected missing ancestry failure: {error:#}"
                 );
             }
+            if name == "TestInvalidTransactionPrefix" && r.header.height == 2 {
+                let parent = range.head().clone();
+                let bad = raw("FalseTransactionPenalty")?;
+                let wrong = ReplayRecord::decode_canonical(&bad)?;
+                assert_eq!(r.original_input, wrong.original_input);
+                assert_eq!(r.signatures[0], wrong.signatures[0]);
+                assert_eq!(wrong.body.predicate(), INVALID_TRANSACTION);
+                let err = range.advance(&bad, &witness, &[], &[], None).unwrap_err();
+                assert_eq!(err.to_string(), "no invalid transaction");
+                let err = unsigned
+                    .advance(wrong.replay_inputs(), &witness, &[], &[], None)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), "no invalid transaction");
+                assert_eq!(range.head(), &parent);
+                assert_eq!(unsigned.head(), &parent);
+            }
+            if step.get("UnusedMemberWitness").is_some() {
+                let parent = range.head().clone();
+                let extra = raw("UnusedMemberWitness")?;
+                let error = range.advance(&record, &extra, &[], &[], None).unwrap_err();
+                assert_eq!(error.to_string(), "unused historical member rows");
+                let error = unsigned
+                    .advance(r.replay_inputs(), &extra, &[], &[], None)
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "unused historical member rows");
+                assert_eq!(range.head(), &parent);
+                assert_eq!(unsigned.head(), &parent);
+            }
             if let Some(required) = step.get("RequiredNode") {
+                let parent = range.head().clone();
                 let required: B256 = serde_json::from_value(required.clone())?;
                 let mut sections = rlp_list(&witness)?;
                 let mut el = rlp_list(sections[3])?;
@@ -1748,12 +1848,13 @@ fn request_histories() -> Result<()> {
                     )
                     .unwrap_err();
                 assert!(
-                    matches!(
-                        error.downcast_ref::<eth_trie::TrieError>(),
+                    error.chain().any(|cause| matches!(
+                        cause.downcast_ref::<eth_trie::TrieError>(),
                         Some(eth_trie::TrieError::MissingTrieNode { node_hash, .. }) if *node_hash == required
-                    ),
+                    )),
                     "expected missing trie node {required}: {error:#}"
                 );
+                assert_eq!(range.head(), &parent);
             }
             if let Some(interval) = step.get("Interval") {
                 use metis_execution_stf::{Interval, IntervalAnchor, execute};
@@ -2141,10 +2242,44 @@ fn request_histories() -> Result<()> {
             let replay::UnsignedResult {
                 block: result,
                 auth_roots: roots,
+                transaction_failure,
                 ..
             } = unsigned.advance(r.replay_inputs(), &witness, &header, &requests, None)?;
             assert_eq!(result, signed);
             assert_eq!(unsigned.head(), range.head());
+            let expected_fault = match (name, r.header.height) {
+                (
+                    "TestInvalidTransactionA"
+                    | "TestInvalidTransactionB"
+                    | "TestInvalidTransactionC",
+                    1,
+                )
+                | ("TestInvalidTransactionSettlement", 1 | 2)
+                | ("TestInvalidTransactionFIFO", 5 | 7)
+                | ("TestInvalidTransactionReveal", 2) => Some((0, "nonce")),
+                ("TestInvalidTransactionD", 1) => Some((0, "fee width")),
+                ("TestInvalidTransactionPrefix", 1) | ("TestInvalidTransactionAncestor", 3) => {
+                    Some((2, "nonce"))
+                }
+                ("TestInvalidTransactionFunding", 1) => Some((3, "DA balance")),
+                _ => None,
+            };
+            assert_eq!(
+                transaction_failure.map(|f| (f.index, f.reason)),
+                expected_fault,
+                "{name}"
+            );
+            assert_eq!(
+                r.body.predicate() == INVALID_TRANSACTION,
+                expected_fault.is_some()
+            );
+            if expected_fault.is_some() {
+                let parent = &r.body.context.parent;
+                assert!(signed.is_none());
+                assert_eq!(range.head().e, parent.e);
+                assert_eq!(range.head().execution_hash, parent.execution_hash);
+                assert_eq!(range.head().execution_root, parent.execution_root);
+            }
             if let Some(cursor) = &mut split {
                 // A new Batch after H1 and a resumed shard have different fold
                 // domains, but must yield the same results and obligations.
@@ -2187,6 +2322,8 @@ fn request_histories() -> Result<()> {
             }
             if check_go_auth_roots {
                 let expected = match r.header.height {
+                    h if name == "TestInvalidTransactionReveal" => [2, 3, 4][h as usize - 1],
+                    h if name == "TestInvalidTransactionSettlement" => [2, 2, 1, 1][h as usize - 1],
                     h if cold => [1, 1, 1, 2, 2][h as usize - 1],
                     h if mixed => [2, 1, 1, 2, 2][h as usize - 1],
                     h if self_expiry && h == expiry_height => 1,

@@ -30,6 +30,7 @@ const (
 	InvalidKeyReveal          = protocol.InvalidKeyRevealPredicate
 	InvalidTransactionCount   = protocol.InvalidTransactionCountPredicate
 	InvalidExecutionBlockSize = protocol.InvalidExecutionBlockSizePredicate
+	InvalidTransaction        = protocol.InvalidTransactionPredicate
 )
 
 // Round evaluates one auction against its authenticated parent.
@@ -320,6 +321,9 @@ func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, che
 		next, err := n.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header.Time, protocol.NoReveal)
 		return next, nil, 0, nil, err
 	}
+	parent := *n.Native
+	parent.Tree.EnsureTracking()
+	n.Native = &parent
 	transition, predicate, fault, err := n.checkReplayCandidate(ctx, r, check)
 	if err != nil {
 		return zero, nil, 0, nil, err
@@ -338,6 +342,9 @@ func (n Round) evaluateReplay(ctx context.Context, r *protocol.ReplayRecord, che
 		candidate = transition.Execution
 	}
 	next, err := n.Native.ApplyDiscipline(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount, r.Header.Time, protocol.InvalidPayload)
+	if err == nil && predicate == InvalidTransaction && candidate.Witness != nil {
+		err = n.verifyAdmissionWitness(ctx, r, check, candidate, &next)
+	}
 	return next, candidate, predicate, fault, err
 }
 
@@ -396,6 +403,14 @@ func (n Round) checkReplayCandidate(ctx context.Context, r *protocol.ReplayRecor
 		return nil, 0, nil, errors.New("key reveal penalty lacks an invalid reveal")
 	}
 	t, err := n.preExecuteNormal(ctx, production.Open.Context(), FixedBid(production.Winner.Bid.SequencerIndex, production.Winner.Bid.Amount), &input, request)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, 0, nil, ctxErr
+	}
+	// A wrapped or joined error may carry an additional local failure.
+	if failure, ok := err.(*execution.AdmissionFailure); ok { //nolint:errorlint // Only the exact verified fault is attributable.
+		// The partial NORMAL has no installable state or candidate opening.
+		return &CandidateTransition{Execution: &execution.Candidate{Witness: failure.Witness, Failure: failure.TransactionError}}, InvalidTransaction, nil, nil
+	}
 	if _, oversized := errors.AsType[*execution.BlockSizeError](err); oversized && t != nil {
 		return t, InvalidExecutionBlockSize, nil, nil
 	}

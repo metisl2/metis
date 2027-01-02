@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -122,9 +123,13 @@ try {
     }
     env.METIS_SOURCE_HISTORY_ARCHIVE = join(work, "source-history.tar.gz");
   }
-  const requests = readdirSync(join(vectors, "requests"))
-    .filter((name) => /^Test.*\.json(?:\.gz)?$/.test(name))
-    .map((name) => name.split(".")[0]);
+  // The fee-width cases share one Go test. Derive its outputs from the
+  // independent inputs so a missing history can also be regenerated.
+  const admission = JSON.parse(readFileSync(join(vectors, "invalid-transaction.json"), "utf8"));
+  const cases = admission.rows.map(({ name }) => `TestInvalidTransaction${name}.json`);
+  const requests = readdirSync(join(vectors, "requests")).filter(
+    (name) => /^Test.*\.json(?:\.gz)?$/.test(name) && !cases.includes(name),
+  );
   const maximumBlobs = join(work, "maximum-record-blobs.json");
   const blocks = ["full-block-interval", "state-block-interval"];
   const combined = join(work, "origin-queue-minbond");
@@ -142,7 +147,8 @@ try {
       "-run",
       "^(" +
         [
-          ...requests,
+          ...requests.map((name) => name.split(".")[0]),
+          "TestInvalidTransaction",
           "TestValidatorColdStart",
           "TestValidatorIndexExhaustion",
           "TestMixedProduction",
@@ -150,6 +156,7 @@ try {
           "TestConcentratedKeySettlement",
           "TestKeyExpiryWithWithdrawals",
           "TestFullBlockStateInterval",
+          "TestAdmissionAtCandidateLimit",
           "TestExecutionBlockSize",
           "TestExecutionHashArchive",
           "TestPenaltyTransitionExport",
@@ -192,6 +199,26 @@ try {
       stdio: "inherit",
     },
   );
+  const executionFiles = [
+    "admission-0.json.gz",
+    "admission-64.json.gz",
+    "oversized.json.gz",
+    "oversized-wrong-hash.json.gz",
+    "wrong-hash.json",
+    "penalty-transitions.json.gz",
+    "parent-before-normal.json.gz",
+    "scheduled-backlog.json.gz",
+    "stale-open.json.gz",
+  ];
+  // A successful go test can still skip a generator. Check the fresh
+  // staging directory before copying any outputs over approved fixtures.
+  const requestFiles = [...requests, ...cases].map((file) => join("requests", file));
+  const missing = [...requestFiles, ...executionFiles].filter(
+    (file) => !statSync(join(work, file), { throwIfNoEntry: false })?.size,
+  );
+  if (missing.length) {
+    throw new Error("Missing generated histories: " + missing.join(", "));
+  }
   if (rebuild) {
     const sourceFees = "source-update-fees.json";
     execFileSync(
@@ -266,15 +293,7 @@ try {
     join(work, "outbox-execution.json"),
     join(vectors, "bridge", "outbox-execution.json"),
   );
-  for (const file of [
-    "oversized.json.gz",
-    "oversized-wrong-hash.json.gz",
-    "wrong-hash.json",
-    "penalty-transitions.json.gz",
-    "parent-before-normal.json.gz",
-    "scheduled-backlog.json.gz",
-    "stale-open.json.gz",
-  ]) {
+  for (const file of executionFiles) {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));
   }
   copyFileSync(join(work, "reentry.blob.gz"), join(vectors, "da/reentry.blob.gz"));

@@ -12,7 +12,9 @@ use metis_protocol::ReplaySchedule;
 use metis_protocol::l1::history::{HistoryFact, HistoryFacts};
 use metis_protocol::l1::{Anchor, Authority, Finality};
 use metis_protocol::normal::{Bid, ReplayIdentity, ReplayInputs, ReplayRecord, WitnessSections};
-use metis_protocol::normal::{INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, NORMAL};
+use metis_protocol::normal::{
+    INVALID_EXECUTION_BLOCK_SIZE, INVALID_EXECUTION_HASH, INVALID_TRANSACTION, NORMAL,
+};
 use metis_protocol::{Hash, NetworkInstanceID};
 use ssz::Decode;
 
@@ -43,7 +45,7 @@ pub fn verify(
 ) -> Result<(metis_protocol::normal::Head, Option<super::normal::Public>)> {
     let signed = ReplayRecord::decode_canonical(raw_record)?;
     let replay = ReplayWitness::open(parent, context.schedule, witness)?;
-    let (head, block, _) = replay.verify(
+    let result = replay.verify(
         parent,
         context,
         signed.replay_inputs(),
@@ -51,7 +53,14 @@ pub fn verify(
         raw_header,
         requests,
     )?;
-    Ok((head, block.map(|b| b.public)))
+    Ok((result.head, result.block.map(|b| b.public)))
+}
+
+/// Diagnostic derived locally. The protocol commits only the predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransactionFailure {
+    pub index: usize,
+    pub reason: &'static str,
 }
 
 /// Conditional State output. The caller must bind the ordered obligations to
@@ -61,6 +70,26 @@ pub struct UnsignedResult {
     pub head: metis_protocol::normal::Head,
     pub block: Option<super::normal::Public>,
     pub auth_roots: Vec<[u8; 32]>,
+    /// Local diagnostic excluded from the State, Replay and Signature commitments.
+    pub transaction_failure: Option<TransactionFailure>,
+}
+
+struct VerifiedHeight {
+    head: metis_protocol::normal::Head,
+    block: Option<ExecutedBlock>,
+    auth_roots: Vec<[u8; 32]>,
+    transaction_failure: Option<TransactionFailure>,
+}
+
+impl VerifiedHeight {
+    fn into_unsigned(self) -> UnsignedResult {
+        UnsignedResult {
+            head: self.head,
+            block: self.block.map(|b| b.public),
+            auth_roots: self.auth_roots,
+            transaction_failure: self.transaction_failure,
+        }
+    }
 }
 
 /// Replay DA inputs against a trusted parent and authenticated source context.
@@ -73,13 +102,9 @@ pub fn verify_unsigned(
     requests: &[Bytes],
 ) -> Result<UnsignedResult> {
     let replay = ReplayWitness::open(parent, context.schedule, witness)?;
-    let (head, block, auth_roots) =
-        replay.verify(parent, context, input, None, raw_header, requests)?;
-    Ok(UnsignedResult {
-        head,
-        block: block.map(|b| b.public),
-        auth_roots,
-    })
+    Ok(replay
+        .verify(parent, context, input, None, raw_header, requests)?
+        .into_unsigned())
 }
 
 struct ReplayWitness<'a> {
@@ -113,11 +138,7 @@ impl<'a> ReplayWitness<'a> {
         signed: Option<&ReplayRecord>,
         raw_header: &[u8],
         requests: &[Bytes],
-    ) -> Result<(
-        metis_protocol::normal::Head,
-        Option<ExecutedBlock>,
-        Vec<[u8; 32]>,
-    )> {
+    ) -> Result<VerifiedHeight> {
         use metis_protocol::{Hash, native::NativeParent, normal::Input};
         use ssz::Decode;
         let Self {
@@ -188,7 +209,53 @@ impl<'a> ReplayWitness<'a> {
                     "unexpected candidate opening"
                 );
                 ensure!(witness_count_matches?, "incorrect key reveal witness count");
-                return Ok((head, None, auth));
+                let transaction_failure = if record.body.predicate() == INVALID_TRANSACTION {
+                    // Reopen the original CL parent. Discipline cannot fund or
+                    // change the transaction trial that establishes this fault.
+                    let trial = NativeParent::open_sections(
+                        context.schedule,
+                        Hash(parent.consensus_root),
+                        sections,
+                    )?;
+                    let input = Input::from_ssz_bytes(&record.original_input)
+                        .map_err(|e| anyhow::anyhow!("input SSZ: {e:?}"))?;
+                    let h = Header {
+                        beneficiary: trial.producer(&record)?.into(),
+                        parent_hash: parent.execution_hash.into(),
+                        parent_beacon_block_root: Some(parent.block_id.into()),
+                        number: parent
+                            .e
+                            .checked_add(1)
+                            .context("execution height overflow")?,
+                        timestamp: record.body.context.execution_time,
+                        slot_number: Some(record.header.height),
+                        base_fee_per_gas: prev
+                            .next_block_base_fee(alloy_eips::eip1559::BaseFeeParams::ethereum()),
+                        gas_limit: expected_gas,
+                        excess_blob_gas: Some(0),
+                        blob_gas_used: Some(0),
+                        ..Default::default()
+                    };
+                    let begin = super::normal::Begin {
+                        schedule: context.schedule,
+                        chain_id: context.chain_id,
+                        execution_genesis: context.execution_genesis,
+                        da_price,
+                        penalty_gwei: trial.penalty_gwei(),
+                        projection: context.projection,
+                        origin_storage_root: context.origin_storage_root,
+                    };
+                    trial.begin_transaction_trial(&record, &input, reveal_witnesses, hub)?;
+                    Some(super::normal::failed_transaction(begin, &h, el, &input)?)
+                } else {
+                    None
+                };
+                return Ok(VerifiedHeight {
+                    head,
+                    block: None,
+                    auth_roots: auth,
+                    transaction_failure,
+                });
             }
             native = NativeParent::open_sections(
                 context.schedule,
@@ -335,7 +402,12 @@ impl<'a> ReplayWitness<'a> {
             head.e = number;
             head.execution_root = result.public.post_root.0;
         }
-        Ok((head, normal.then_some(result), auth))
+        Ok(VerifiedHeight {
+            head,
+            block: normal.then_some(result),
+            auth_roots: auth,
+            transaction_failure: None,
+        })
     }
 }
 
@@ -508,7 +580,7 @@ impl RangeReplay {
         history: Option<&serde_json::Value>,
     ) -> Result<Option<super::normal::Public>> {
         let signed = ReplayRecord::decode_canonical(raw)?;
-        let (public, _) = self.advance_inputs(
+        let result = self.advance_inputs(
             schedule,
             signed.replay_inputs(),
             Evidence::Signed(&signed),
@@ -517,7 +589,7 @@ impl RangeReplay {
             requests,
             history,
         )?;
-        Ok(public)
+        Ok(result.block.map(|b| b.public))
     }
 
     /// Enter conditional replay without carrying earlier Batch facts.
@@ -607,7 +679,7 @@ impl RangeReplay {
         header: &[u8],
         requests: &[Bytes],
         history: Option<&serde_json::Value>,
-    ) -> Result<(Option<super::normal::Public>, Vec<[u8; 32]>)> {
+    ) -> Result<VerifiedHeight> {
         ensure!(
             schedule.network() == self.instance,
             "unexpected replay schedule network"
@@ -654,7 +726,7 @@ impl RangeReplay {
             Evidence::Signed(record) => Some(*record),
             Evidence::Conditional(_) => None,
         };
-        let (head, output, auth) = replay.verify(
+        let result = replay.verify(
             &self.head,
             ReplayContext {
                 outbox_domain: self.outbox_domain,
@@ -673,8 +745,11 @@ impl RangeReplay {
             requests,
         )?;
         if let Evidence::Conditional(fold) = evidence {
-            fold.auth =
-                metis_protocol::signature_batch::append_auth_height(fold.auth, head.h, &auth)?;
+            fold.auth = metis_protocol::signature_batch::append_auth_height(
+                fold.auth,
+                result.head.h,
+                &result.auth_roots,
+            )?;
         }
         // The publication plan was consumed even for a CL-only outcome.
         // Record it before a successful NORMAL can replace the parent.
@@ -686,7 +761,7 @@ impl RangeReplay {
         if let Some(next) = new {
             self.pending = Some(next);
         }
-        if let Some(block) = &output {
+        if let Some(block) = &result.block {
             self.outbox = block.outbox;
             self.origin_storage_root = Some(block.origin_storage_root);
             self.applied = Applied::Root(parent);
@@ -695,8 +770,8 @@ impl RangeReplay {
                 self.published_auth_version = update_auth_version;
             }
         }
-        self.head = head;
-        Ok((output.map(|b| b.public), auth))
+        self.head = result.head.clone();
+        Ok(result)
     }
 }
 
@@ -1083,7 +1158,7 @@ impl<'a> StateReplay<'a> {
             replay: append_replay_height(self.cumulative.replay, height, encoded)?,
             ..self.cumulative
         };
-        let (block, auth_roots) = self.parent.cursor.advance_inputs(
+        let result = self.parent.cursor.advance_inputs(
             self.parent.schedule,
             input,
             Evidence::Conditional(&mut fold),
@@ -1093,11 +1168,7 @@ impl<'a> StateReplay<'a> {
             history,
         )?;
         self.cumulative = fold;
-        Ok(UnsignedResult {
-            head: self.head().clone(),
-            block,
-            auth_roots,
-        })
+        Ok(result.into_unsigned())
     }
 
     /// Only the History set drains here. Both commitments and any pending

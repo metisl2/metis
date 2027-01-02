@@ -169,6 +169,9 @@ func readItem[T any](tree *Tree, ns uint16, index uint64) T {
 	return v
 }
 
+// ErrInvalidLedgerPreimage indicates that a decoded ledger value failed authentication against its leaf.
+var ErrInvalidLedgerPreimage = errors.New("invalid native ledger preimage")
+
 func readLedgerValue[T any](tree *Tree, ns uint16, key []byte) (v T, exists bool) {
 	path := hash(keyDomain, tree.network[:], le16(ns), key)
 	n := tree.leafAt(path)
@@ -181,7 +184,7 @@ func readLedgerValue[T any](tree *Tree, ns uint16, key []byte) (v T, exists bool
 	}
 	root, err := nativeCodec.HashTreeRoot(&v)
 	if err != nil || hash(leafDomain, path[:], le16(ns), le16(1), root[:]) != n.hash {
-		tree.fault = errors.New("invalid native ledger preimage")
+		tree.fault = ErrInvalidLedgerPreimage
 		return
 	}
 	return v, true

@@ -25,6 +25,7 @@ pub const INVALID_EXECUTION_HASH: u8 = 2;
 pub const INVALID_KEY_REVEAL: u8 = 3;
 pub const INVALID_TRANSACTION_COUNT: u8 = 4;
 pub const INVALID_EXECUTION_BLOCK_SIZE: u8 = 5;
+pub const INVALID_TRANSACTION: u8 = 6;
 pub const MIN_CANDIDATE_BYTES: u64 = 1 << 20;
 pub const MAX_CANDIDATE_BYTES: u64 = 8 << 20;
 
@@ -766,7 +767,10 @@ impl ReplayInputs {
             | (INVALID_PAYLOAD, INVALID_TRANSACTION_COUNT)
             | (
                 INVALID_PAYLOAD,
-                INVALID_EXECUTION_HASH | INVALID_EXECUTION_BLOCK_SIZE | INVALID_KEY_REVEAL,
+                INVALID_EXECUTION_HASH
+                | INVALID_EXECUTION_BLOCK_SIZE
+                | INVALID_TRANSACTION
+                | INVALID_KEY_REVEAL,
             ) => {}
             _ => {
                 return Err(anyhow!(
@@ -1175,6 +1179,7 @@ impl ReplayInputs {
                             INVALID_EXECUTION_HASH
                                 | INVALID_EXECUTION_BLOCK_SIZE
                                 | INVALID_TRANSACTION_COUNT
+                                | INVALID_TRANSACTION
                                 | INVALID_KEY_REVEAL,
                             true
                         )

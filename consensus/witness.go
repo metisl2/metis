@@ -21,6 +21,9 @@ import (
 	"github.com/metisl2/metis/state"
 )
 
+// ErrWitnessMemberSet indicates that the witness did not supply exactly the members used by replay.
+var ErrWitnessMemberSet = errors.New("native witness member set mismatch")
+
 // The bounded role table and the opened SMT paths authenticate the native parent.
 // The EL read set comes from geth’s stateless witness.
 type Witness struct {
@@ -28,6 +31,23 @@ type Witness struct {
 	NativeValues [][]byte
 	Proof        state.Frontier
 	EL           *stateless.Witness
+}
+
+// EncodeWitness captures the same joint parent for local verification and archive replay.
+func (round Round) EncodeWitness(el *stateless.Witness, next *state.BidState) ([]byte, error) {
+	parent, err := round.Native.WitnessParent(next)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := NativeValues(parent)
+	if err != nil {
+		return nil, err
+	}
+	proof, err := parent.SnapshotProof(next)
+	if err != nil {
+		return nil, err
+	}
+	return rlp.EncodeToBytes(&Witness{Parent: round.Head, NativeValues: rows, Proof: proof, EL: el})
 }
 
 func (w *Witness) NativeParent(image *genesis.Image) (state.BidState, error) {
@@ -209,7 +229,7 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 	}
 	expected, err := s.WitnessParent(&next.Native)
 	if err != nil || !maps.Equal(s.Members, expected.Members) {
-		return WitnessResult{}, errors.New("native witness member set mismatch")
+		return WitnessResult{}, ErrWitnessMemberSet
 	}
 	if err := s.Tree.VerifyOpenings(w.Proof); err != nil {
 		return WitnessResult{}, err

@@ -76,6 +76,62 @@ fn genesis_published() -> alloy_primitives::B256 {
 }
 
 #[test]
+fn invalid_transaction_public_input() -> anyhow::Result<()> {
+    use metis_da_blob::manifest::visit_proven_stream;
+    use metis_protocol::normal::{INVALID_TRANSACTION, ReplayRecord};
+    use ssz::Encode;
+    // Two consecutive penalties exercise both prefix forms. The third
+    // record settles them with the same inherited publication.
+    let history: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/testvectors/requests/TestInvalidTransactionSettlement.json"
+    ))?;
+    let steps = history["Steps"].as_array().unwrap();
+    let mut rows = Vec::new();
+    let mut records = Vec::new();
+    let mut prior = None;
+    for step in steps {
+        let r = ReplayRecord::decode_canonical(&hex::decode(step["Record"].as_str().unwrap())?)?;
+        let raw = r.replay_inputs().as_ssz_bytes();
+        let compact = project(&raw, prior);
+        if records.len() < 2 {
+            let prefix = if prior.is_none() { 426 } else { 242 };
+            assert_eq!(compact[prefix - 1], INVALID_TRANSACTION);
+            assert_eq!(&compact[prefix..], &r.original_input[..]);
+        }
+        prior = Some(r.header.kind);
+        rows.push(compact);
+        records.push(raw);
+    }
+    let stream = uncompressed_stream(&rows);
+    let mut i = 0;
+    visit_proven_stream(&stream, genesis_published(), usize::MAX, |r, anchor| {
+        assert!(anchor.is_none());
+        assert_eq!(r.as_ssz_bytes(), records[i]);
+        let roots: Vec<B256> = serde_json::from_value(steps[i]["AuthStatementRoots"].clone())?;
+        assert_eq!(
+            r.auth_roots()?,
+            roots.into_iter().map(|root| root.0).collect::<Vec<_>>()
+        );
+        i += 1;
+        Ok(())
+    })?;
+    assert_eq!(i, 4);
+    rows[1][241] = 7;
+    assert!(
+        visit_proven_stream(
+            &uncompressed_stream(&rows),
+            genesis_published(),
+            usize::MAX,
+            |_, _| {
+                panic!("unknown predicate reached delivery");
+            }
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn compact_projection_and_limits() -> anyhow::Result<()> {
     use metis_da_blob::manifest::visit_proven_stream;
     use ssz::Encode;

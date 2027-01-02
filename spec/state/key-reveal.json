@@ -98,7 +98,9 @@
       "canonical SSZ (predicate 1 on failure)",
       "transaction count against parent policy (predicate 4 on overflow, no sidecars)",
       "parent KeyReveal authentication (predicate 3 requires an established fault)",
-      "signed Bid amount and NORMAL execution",
+      "all reveals valid, signed Bid amount and isolated NORMAL preparation",
+      "first failed transaction admission in order (predicate 6, no locator)",
+      "complete NORMAL trial if all transactions were admitted",
       "assembled execution block RLP size (predicate 5 above 8388608 bytes)",
       "execution hash mismatch (predicate 2)"
     ],

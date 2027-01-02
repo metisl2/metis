@@ -202,22 +202,27 @@ The runtime check compares compiled Hub, DepositEscrow and OperationsVault bytec
 
 ### Signature and history fixtures
 
-Use two-space indentation for plain JSON in [spec/testvectors](../spec/testvectors). End new files with a newline. Preserve the exact bytes of existing migration inputs such as `state-delta.json`, whose digest is recorded in the manifest. Four large boundary cases use compact JSON compressed with gzip.
+Use two-space indentation for plain JSON in [spec/testvectors](../spec/testvectors). End new files with a newline. Preserve the exact bytes of existing migration inputs such as `state-delta.json`, whose digest is recorded in the manifest. Large histories use compact JSON compressed with gzip. Examples include the following boundary cases.
 
 - [Maximum transaction count penalty](../spec/testvectors/requests/TestMaximumCountPenalty.json.gz)
+- [FIFO before and after a transaction penalty](../spec/testvectors/requests/TestInvalidTransactionFIFO.json.gz)
+- Maximum-size candidate with the [first](../spec/testvectors/execution-parameters/admission-0.json.gz) or [last](../spec/testvectors/execution-parameters/admission-64.json.gz) transaction rejected
 - [Oversized block](../spec/testvectors/execution-parameters/oversized.json.gz)
 - [Oversized block with an incorrect hash](../spec/testvectors/execution-parameters/oversized-wrong-hash.json.gz)
 - [Stale Open budgets](../spec/testvectors/execution-parameters/stale-open.json.gz)
 
-The refresh script selects signed request histories by Go test name (`requests/Test*.json` and `requests/Test*.json.gz`). The [KeyReveal commitment](../spec/testvectors/requests/key-reveal-commitment.json) has its own generator. Go compares formatted JSON bytes for plain histories and decompressed bytes for gzip histories. To check both formats against the development Genesis after building the contracts, run the following with the export variables unset.
+The [refresh script](../tools/genesis/refresh-history.js) selects Go tests from `requests/Test*.json` and `requests/Test*.json.gz`. It derives the names of `TestInvalidTransactionA` through `TestInvalidTransactionD` from the [independent admission cases](../spec/testvectors/invalid-transaction.json) and runs their common parent `TestInvalidTransaction`. `TestAdmissionAtCandidateLimit` exports both `admission-*.json.gz` files. Register any new generator whose name differs from its outputs and include new execution fixtures in `executionFiles`. The script checks the staging directory for every expected request history and listed execution fixture before replacing approved files. An absent or empty output stops the refresh. The [KeyReveal commitment](../spec/testvectors/requests/key-reveal-commitment.json) has its own generator.
+
+Go compares formatted JSON bytes for plain histories and decompressed bytes for gzip histories. To check both formats against the development Genesis after building the contracts, run the following with the export variables unset.
 
 ```sh
 go test -count=1 ./node -run '^Test(NativePayments|MaximumCountPenalty|ExecutionBlockSize|ExecutionHashArchive|SignedOpenParentBudget)$'
+go test -count=1 -v ./node -run '^Test(InvalidTransaction(Prefix|Ancestor|Funding|FIFO|Reveal|Settlement)?|AdmissionAtCandidateLimit)$'
 cargo test --locked -p metis-protocol --test consensus requests::request_histories -- --exact
-cargo test --locked -p metis-execution-stf --test normal request_histories -- --exact
+cargo test --locked -p metis-execution-stf --test normal -- --exact request_histories maximum_transaction_penalty
 ```
 
-Both Rust tests replay the request and production histories by default. Set `METIS_REQUEST_HISTORY_DIR` for the execution STF test to replay only the histories in a selected directory.
+Both Rust `request_histories` tests replay the request and production histories by default. Set `METIS_REQUEST_HISTORY_DIR` for the execution STF test to replay only the histories in a selected directory.
 
 The offline refresh includes the [mixed production histories](../spec/testvectors/production). To rebuild just those fixtures, run the following after building the contracts. Check the authenticated parent, per-height signature counts and final roots in both implementations before accepting them.
 
@@ -337,6 +342,10 @@ Start a fresh development deployment with matching binaries, DA codecs, proof pr
 Codec 1 projects the installed signed record to [compact bytes](design/da-settlement/publication.md#34-compactrecord-da-codec-1) within each Segment. Compare the recovered canonical SSZ to the signed source before comparing identities. For a codec-only change, preserve the native history, signature vectors, fee inputs and protocol commitments for fixed endpoints. Use a separate checkout and output directory for candidates. Review the seven production JSON files for changes outside `Batch`, check `reentry.blob.gz` against that same source, and inspect the output paths in [refresh-da.sh](../tools/genesis/refresh-da.sh) before running it. Regenerate derived physical identities only after verifying the input history. Keep the live `accepted-range.json` independent of the local `current-range.json`.
 
 Start with `make contracts-build` and `mkdir -p build`. Generate the reference bytes with `node spec/testvectors/scripts/compact.mjs > build/compact.json`. The generator uses native SSZ offsets, typed tree roots and the signed schedule history. It checks all 15 prefix lengths, 784 and 958 bytes for the two NONE layouts and the three scheduled streams. Check `da/compact.json` before updating `segment/`, `pair/`, `proven-stream.json`, the current and backlog ranges and `scheduled.json`. In `proven-stream.json`, `encodedBytes`, `compactExpandedBytes` and `expandedBytes` are L, Q and R respectively.
+
+#### Invalid transaction fixtures
+
+Regenerate the [independent admission cases](../spec/testvectors/invalid-transaction.json) with `node spec/testvectors/scripts/invalid-transaction.mjs | cmp - spec/testvectors/invalid-transaction.json`. The script signs raw RLP fields so host transaction integer limits cannot determine the expected outcome. For the two creation cases, concatenate the prefix, the specified number of zero bytes and the suffix. Run the [node cases](plans/m2.md#transaction-admission-and-discipline) and [signed and conditional State replay](plans/m5.md#invalid-transaction-replay) to compare first failures and successor roots. Keep the transaction index and reason out of the ReplayRecord.
 
 #### Conditional Anchor fixtures
 

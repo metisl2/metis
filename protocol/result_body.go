@@ -19,7 +19,7 @@ type AuctionDecision struct {
 
 func (b *AuctionDecision) InvalidPayloadPredicate() bool {
 	switch b.Predicate {
-	case InvalidCandidateSSZPredicate, InvalidExecutionHashPredicate, InvalidKeyRevealPredicate, InvalidTransactionCountPredicate, InvalidExecutionBlockSizePredicate:
+	case InvalidCandidateSSZPredicate, InvalidExecutionHashPredicate, InvalidKeyRevealPredicate, InvalidTransactionCountPredicate, InvalidExecutionBlockSizePredicate, InvalidTransactionPredicate:
 		return true
 	}
 	return false

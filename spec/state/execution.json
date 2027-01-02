@@ -57,6 +57,11 @@
       "opening": "first fault"
     },
     {
+      "id": 6,
+      "name": "InvalidTransaction",
+      "opening": "all KeyReveals and parent Witness through first failed admission, no candidate Header or requests"
+    },
+    {
       "id": 5,
       "name": "InvalidExecutionBlockSize",
       "opening": "full execution, any signed hash"
@@ -67,6 +72,33 @@
       "opening": "full execution, legal size"
     }
   ],
+  "invalidTransaction": {
+    "predicate": 6,
+    "result": "INVALID_PAYLOAD",
+    "production": "Auction",
+    "evidence": "DecisionEvidence.None",
+    "input": "complete OriginalInput bound to the winning Bid descriptor",
+    "preconditions": ["authenticated historical parent and publication plan", "valid Open, Bid, Selection and decision window", "canonical SSZ within parent limits", "all KeyReveals valid", "isolated NORMAL preparation at parent DA price"],
+    "profile": "V1 Amsterdam",
+    "envelopes": ["legacy", 1, 2, 4],
+    "maxInitcodeBytes": 131072,
+    "maxFeeAndValueBits": 256,
+    "firstFailureInTransactionOrder": [
+      "unsupported type", "transaction encoding", "chain ID", "transaction signature",
+      "fee width", "tip width", "value width", "DA balance", "nonce",
+      "transaction total gas limit exceeded", "sender code", "tip above cap",
+      "fee below base", "empty authorization list", "initcode length",
+      "block gas limit reached", "gas purchase", "intrinsic gas", "floor gas"
+    ],
+    "gasReservation": ["min(gasLimit, maxTransactionExecutionGas) <= remainingExecutionGas", "gasLimit <= remainingStateGas"],
+    "purchase": "gasLimit * feeCap + value <= post-DA balance in exact arithmetic",
+    "localOnly": ["zero-based transaction index", "reason"],
+    "admittedExecution": ["success", "REVERT", "execution out of gas", "other valid failed receipt"],
+    "unproven": ["missing Witness or History", "read failure", "system failure", "cancellation", "timeout", "local resource failure", "unclassified error"],
+    "signing": "reproduce the first failure independently and disciplinary root from the authenticated parent and collected joint CL and EL Witness",
+    "effect": "discard trial and apply discipline once from original parent, preserving EL, Outbox, Published and Applied",
+    "vectors": "../testvectors/invalid-transaction.json"
+  },
   "production": {
     "eligibility": "authenticated parent registry and parameters at BuildContext.OpenTime",
     "auction": "nonempty eligible set, including zero BidBalance",

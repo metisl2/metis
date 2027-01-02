@@ -30,6 +30,15 @@ type accessSet map[protocol.Hash]struct{}
 
 func (t *Tree) EndTrace() { t.access = nil; t.memberReads = nil }
 func (t *Tree) Track()    { t.access = make(accessSet); t.memberReads = make(map[uint64]bool) }
+
+// EnsureTracking starts a trace on a fresh production parent and preserves
+// any reads already recorded during signed or stateless verification.
+func (t *Tree) EnsureTracking() {
+	if t.access == nil {
+		t.Track()
+	}
+}
+
 func (t *Tree) touch(path digest) {
 	if t.access != nil {
 		t.access[path] = struct{}{}
