@@ -101,6 +101,7 @@ func TestInvalidTransaction(t *testing.T) {
 		Sender common.Address
 		Rows   []struct {
 			Name          string
+			First         string
 			Raw           hexutil.Bytes
 			MissingSender string
 		}
@@ -121,19 +122,10 @@ func TestInvalidTransaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			offer := attributedOffer(f, evidence, common.Hash{1})
-			produce := func() ([]byte, error) {
-				return f.n.ProduceBlock(t.Context(), &f.clock, f.val, Production{Offers: []consensus.Offer{offer}, OnPublicAuction: f.publish})
+			r := f.transactionPenalty(attributedOffer(f, evidence, common.Hash{1}), 0, row.First)
+			if r.Decision.Evidence.Variant != 0 || !bytes.Equal(r.OriginalInput, evidence) {
+				t.Fatal("expected invalid transaction with None evidence")
 			}
-			raw, err := produce()
-			if err != nil {
-				t.Fatal(err)
-			}
-			r, err := protocol.DecodeRecord(raw)
-			if err != nil || r.Decision.Predicate != 6 || r.Decision.Evidence.Variant != 0 || !bytes.Equal(r.OriginalInput, evidence) {
-				t.Fatal("expected invalid transaction with None evidence", err)
-			}
-			f.installRecord(raw)
 			f.recordKeyRevealAuthRoots()
 			head := f.n.Head()
 			if head.H != 1 || head.E != parent.E || head.ExecutionHash != parent.ExecutionHash || head.ExecutionRoot != parent.ExecutionRoot || !f.n.native.Members[0].SlashRestricted {
@@ -176,35 +168,72 @@ func TestInvalidTransaction(t *testing.T) {
 				f.steps[0].RequiredNode = &hash
 			}
 			delete(witness.EL.State, string(leaf))
-			check := func(missing bool) {
+			check := func(missing *common.Hash) {
 				t.Helper()
 				damaged, err := rlp.EncodeToBytes(&witness)
 				if err != nil {
 					t.Fatal(err)
 				}
-				got, err := fresh.VerifyWitness(t.Context(), raw, damaged)
-				if (err != nil) != missing || !missing && got != head {
-					t.Fatal("wrong verdict with missing proof", err)
+				got, err := fresh.VerifyWitness(t.Context(), f.steps[0].Record, damaged)
+				if fresh.Head() != parent {
+					t.Fatal("witness verification advanced the parent")
+				}
+				if missing == nil {
+					if err != nil || got != head {
+						t.Fatal("unread sender proof changed the verdict", err)
+					}
+				} else if node, ok := errors.AsType[*trie.MissingNodeError](err); !ok || node.NodeHash != *missing {
+					t.Fatalf("expected missing trie node %s, got %v", *missing, err)
 				}
 			}
-			check(required)
+			check(f.steps[0].RequiredNode)
 			witness.EL.State = nil
-			check(true)
+			check(&parent.ExecutionRoot)
 		})
 	}
 }
 
-func invalidTransactions(f *requestHistory, raw ...[]byte) {
+// The penalty root does not commit to the first fault. Check both replay
+// paths against the scenario's expectation on the same pre-penalty parent.
+func (f *requestHistory) transactionPenalty(offer consensus.Offer, index int, reason string) *protocol.Record {
+	f.t.Helper()
+	parent := f.replica.fork()
+	f.block(offer)
+	r, err := protocol.DecodeRecord(f.steps[len(f.steps)-1].Record)
+	if err != nil || r.Decision.Predicate != protocol.InvalidTransactionPredicate {
+		f.t.Fatal("missing transaction penalty", err)
+	}
+	check := func(mode string, got consensus.Successor, err error) {
+		f.t.Helper()
+		if err != nil || got.Head != f.n.Head() {
+			f.t.Fatalf("%s replay at H%d: wrong successor: %v", mode, r.Header.Height, err)
+		}
+		prefix := got.Execution.Prefix()
+		if prefix == nil || prefix.Failure == nil || got.Execution.Executed() != nil {
+			f.t.Fatalf("%s replay at H%d: expected only a rejected prefix", mode, r.Header.Height)
+		}
+		if fault := prefix.Failure; fault.Index != index || fault.Reason != reason {
+			f.t.Fatalf("%s replay at H%d: first fault (%d, %q), want (%d, %q)", mode, r.Header.Height, fault.Index, fault.Reason, index, reason)
+		}
+	}
+	signed, err := parent.verificationRound().Verify(f.t.Context(), r)
+	check("signed", signed.Successor, err)
+	input, err := r.ReplayInputs()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	conditional, err := parent.verificationRound().ReplayConditional(f.t.Context(), &input)
+	check("conditional", conditional, err)
+	return r
+}
+
+func invalidTransactions(f *requestHistory, index int, reason string, raw ...[]byte) {
 	f.t.Helper()
 	input, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: raw})
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	f.block(attributedOffer(f, input, common.Hash{1}))
-	r, err := protocol.DecodeRecord(f.steps[len(f.steps)-1].Record)
-	if err != nil || r.Decision.Predicate != protocol.InvalidTransactionPredicate {
-		f.t.Fatal("missing transaction penalty", err)
-	}
+	f.transactionPenalty(attributedOffer(f, input, common.Hash{1}), index, reason)
 }
 
 func TestInvalidTransactionPrefix(t *testing.T) {
@@ -225,7 +254,7 @@ func TestInvalidTransactionPrefix(t *testing.T) {
 	}
 	read := f.tx(3, hub, 0, "allocated")
 	revert := f.signedTx(3, hub, 0, []byte{0xff})
-	invalidTransactions(f, read, revert, read, []byte{0xff})
+	invalidTransactions(f, 2, "nonce", read, revert, read, []byte{0xff})
 	if f.n.head.E != 0 {
 		t.Fatal("prefix persisted")
 	}
@@ -419,7 +448,7 @@ func TestInvalidTransactionAncestor(t *testing.T) {
 		t.Fatal("unexpected first fault", err)
 	}
 	before := f.n.Head()
-	invalidTransactions(f, txs...)
+	invalidTransactions(f, 2, "nonce", txs...)
 	var witness consensus.Witness
 	if err := rlp.DecodeBytes(f.steps[2].Witness, &witness); err != nil || len(witness.EL.Headers) < 3 || f.n.Head().ExecutionRoot != before.ExecutionRoot {
 		t.Fatal("failed transaction ancestry", err)
@@ -491,7 +520,7 @@ func TestInvalidTransactionFunding(t *testing.T) {
 	if !errors.As(err, &failure) || failure.Index != 3 || failure.Err.Error() != "insufficient DA balance" {
 		t.Fatal("wrong first fault", err)
 	}
-	invalidTransactions(f, txs...)
+	invalidTransactions(f, 3, "DA balance", txs...)
 	if !f.el().GetBalance(account).IsZero() || f.el().GetNonce(account) != 0 {
 		t.Fatal("persisted prefix")
 	}
@@ -507,7 +536,7 @@ func TestInvalidTransactionFIFO(t *testing.T) {
 	parent := f.n.Head()
 	meta, custody := f.n.native.Ledger.Meta, f.n.native.Custody
 	f.nonce[3]++
-	invalidTransactions(f, f.signedTx(3, common.Address{1}, 0, nil))
+	invalidTransactions(f, 0, "nonce", f.signedTx(3, common.Address{1}, 0, nil))
 	if f.n.native.Ledger.Meta != meta || f.n.native.Custody.UnpaidPrincipalGwei != custody.UnpaidPrincipalGwei || f.n.Head().ExecutionRoot != parent.ExecutionRoot {
 		t.Fatal("failed prefix changed FIFO")
 	}
@@ -525,17 +554,14 @@ func TestInvalidTransactionFIFO(t *testing.T) {
 	// member 2 still exists under the authenticated parent but H7 does not
 	// read it. Build a second opening including that genuine historical row.
 	before := f.n.native
+	cursor := f.n.CurrentArchiveCursor()
 	round := f.n.round()
 	raw, err := protocol.MarshalSSZ(&protocol.CandidateInput{Transactions: [][]byte{f.signedTx(3, common.Address{1}, 0, nil)}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.block(f.committedCandidate(1, f.other, raw, common.Hash{1}))
+	record := f.transactionPenalty(f.committedCandidate(1, f.other, raw, common.Hash{1}), 0, "nonce")
 	step := &f.steps[6]
-	record, err := protocol.DecodeRecord(step.Record)
-	if err != nil || record.Decision.Predicate != protocol.InvalidTransactionPredicate {
-		t.Fatal("expected second admission failure", err)
-	}
 	var w consensus.Witness
 	if err := rlp.DecodeBytes(step.Witness, &w); err != nil {
 		t.Fatal(err)
@@ -572,6 +598,18 @@ func TestInvalidTransactionFIFO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	extra := storage.ReplayBundle{Witness: step.UnusedMemberWitness}
+	history := f.n.History()
+	if got, _, err := history.AdvanceArchiveCursor(t.Context(), cursor, record, extra); !errors.Is(err, consensus.ErrWitnessMemberSet) || got != cursor {
+		t.Fatalf("signed replay with unused FIFO member: %v", err)
+	}
+	input, err := record.ReplayInputs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := history.AdvanceProvenArchiveCursor(t.Context(), cursor, &input, extra); !errors.Is(err, consensus.ErrWitnessMemberSet) || got != cursor {
+		t.Fatalf("conditional replay with unused FIFO member: %v", err)
+	}
 }
 
 // A failed execution has PoP obligations but cannot consume an enrollment or
@@ -605,10 +643,9 @@ func TestInvalidTransactionReveal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.block(f.committedCandidate(1, f.other, input, common.Hash{}, sidecars...))
-	r, err := protocol.DecodeRecord(f.steps[1].Record)
-	if err != nil || r.Decision.Predicate != 6 || len(r.KeyRevealWitnesses) != 1 {
-		t.Fatal("expected ID 6 with one authenticated reveal", err)
+	r := f.transactionPenalty(f.committedCandidate(1, f.other, input, common.Hash{}, sidecars...), 0, "nonce")
+	if len(r.KeyRevealWitnesses) != 1 {
+		t.Fatal("expected ID 6 with one authenticated reveal")
 	}
 	if _, err := f.n.native.PendingKeyRequest(1); err != nil {
 		t.Fatal("invalid candidate consumed B", err)
@@ -658,10 +695,9 @@ func TestInvalidTransactionSettlement(t *testing.T) {
 	}
 	want := f.n.native.Custody
 	for i, offer := range []consensus.Offer{attributedOffer(f, payload, common.Hash{1}), f.committedCandidate(1, f.other, payload, common.Hash{1})} {
-		f.block(offer)
-		r, err := protocol.DecodeRecord(f.steps[i].Record)
-		if err != nil || r.Decision.Predicate != 6 || r.Winner.Bid.SequencerIndex != uint64(i) {
-			t.Fatal("wrong penalty", err)
+		r := f.transactionPenalty(offer, 0, "nonce")
+		if r.Winner.Bid.SequencerIndex != uint64(i) {
+			t.Fatal("wrong penalty winner")
 		}
 		price := []uint64{2, 1}[i]
 		want.BidBalanceGwei -= price

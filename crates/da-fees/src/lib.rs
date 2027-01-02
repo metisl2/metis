@@ -161,7 +161,7 @@ mod tests {
             )
         };
         for row in vectors["rows"].as_array().unwrap() {
-            if row["first"] == "fee-width" {
+            if row["first"] == "fee width" {
                 assert!(units(row).is_err());
             } else {
                 assert_eq!(units(row).unwrap(), 128);

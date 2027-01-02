@@ -52,8 +52,8 @@ for (const [name, cap] of [
     cap: cap.toString(),
     hash,
     raw,
-    first: wide ? "fee-width" : "nonce",
-    missingSender: wide ? "fee-width" : "unproven",
+    first: wide ? "fee width" : "nonce",
+    missingSender: wide ? "fee width" : "unproven",
   });
 }
 // With DA price 1 and an empty call, the transfer to OperationsVault is 128.

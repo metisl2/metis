@@ -322,7 +322,7 @@ fn fee_width_and_signature() -> Result<()> {
         };
         let digest: alloy_primitives::B256 = serde_json::from_value(row["hash"].clone())?;
         assert_eq!(keccak256(list(EIP1559_TX_TYPE_ID, &fields[..9])), digest);
-        if row["first"] == "fee-width" {
+        if row["first"] == "fee width" {
             assert_eq!(
                 decode(&raw, 1, 761001).err().unwrap().downcast::<Fault>()?,
                 Fault("fee width")

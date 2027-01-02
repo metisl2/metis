@@ -284,23 +284,21 @@ func TestCandidateTransactions(t *testing.T) {
 				}
 			}
 			if row.GasDebit != 0 {
-				// Inspect the pinned geth trial at the intrinsic/floor error.
-				// ExecuteInput discards this state when returning AdmissionFailure.
+				// Inspect the actual transaction loop before the failed trial is discarded.
 				var tx types.Transaction
 				if err := tx.UnmarshalBinary(row.Raw); err != nil {
 					t.Fatal(err)
 				}
-				msg, err := core.TransactionToMessage(&tx, types.LatestSigner(bc.Config()), header.BaseFee)
-				if err != nil {
-					t.Fatal(err)
-				}
-				trial := db.Copy()
-				trial.SetBalance(sender, uint256.NewInt(row.Balance-row.Debit), tracing.BalanceChangeUnspecified)
+				trial := stateCopy.Copy()
+				vault := new(uint256.Int).AddUint64(trial.GetBalance(fees.OperationsVault), row.Debit)
 				evm := vm.NewEVM(core.NewEVMBlockContext(header, bc, &header.Coinbase), trial, bc.Config(), vm.Config{})
-				_, err = core.ApplyMessage(evm, msg, core.NewGasPool(header.GasLimit))
+				candidate, err := execution.BeginNormal(t.Context(), bc, parent, types.CopyHeader(header), trial, evm, fees)
+				if err == nil {
+					err = execution.ApplyTransactions(candidate, evm, types.Transactions{&tx}, fees)
+				}
 				evm.Release()
-				if !errors.Is(err, expected) || !trial.GetBalance(sender).Eq(uint256.NewInt(row.Balance-row.Debit-row.GasDebit)) {
-					t.Fatalf("case %s: balance after %s = %v, error %v", row.Name, row.First, trial.GetBalance(sender), err)
+				if !errors.Is(err, expected) || !trial.GetBalance(sender).Eq(uint256.NewInt(row.Balance-row.Debit-row.GasDebit)) || !trial.GetBalance(fees.OperationsVault).Eq(vault) {
+					t.Fatalf("case %s: after %s sender=%v vault=%v error=%v", row.Name, row.First, trial.GetBalance(sender), trial.GetBalance(fees.OperationsVault), err)
 				}
 			}
 			// Missing state takes priority over every later error, even with

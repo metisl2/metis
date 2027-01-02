@@ -21,6 +21,9 @@ import (
 	"github.com/metisl2/metis/state"
 )
 
+// ErrWitnessMemberSet indicates that the witness did not supply exactly the members used by replay.
+var ErrWitnessMemberSet = errors.New("native witness member set mismatch")
+
 // The bounded role table and the opened SMT paths authenticate the native parent.
 // The EL read set comes from geth’s stateless witness.
 type Witness struct {
@@ -226,7 +229,7 @@ func (round Round) withWitness(encoded []byte, headers func(ethdb.Database) core
 	}
 	expected, err := s.WitnessParent(&next.Native)
 	if err != nil || !maps.Equal(s.Members, expected.Members) {
-		return WitnessResult{}, errors.New("native witness member set mismatch")
+		return WitnessResult{}, ErrWitnessMemberSet
 	}
 	if err := s.Tree.VerifyOpenings(w.Proof); err != nil {
 		return WitnessResult{}, err

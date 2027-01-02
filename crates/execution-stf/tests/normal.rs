@@ -1816,9 +1816,15 @@ fn request_histories() -> Result<()> {
                 let extra = raw("UnusedMemberWitness")?;
                 let error = range.advance(&record, &extra, &[], &[], None).unwrap_err();
                 assert_eq!(error.to_string(), "unused historical member rows");
+                let error = unsigned
+                    .advance(r.replay_inputs(), &extra, &[], &[], None)
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "unused historical member rows");
                 assert_eq!(range.head(), &parent);
+                assert_eq!(unsigned.head(), &parent);
             }
             if let Some(required) = step.get("RequiredNode") {
+                let parent = range.head().clone();
                 let required: B256 = serde_json::from_value(required.clone())?;
                 let mut sections = rlp_list(&witness)?;
                 let mut el = rlp_list(sections[3])?;
@@ -1848,6 +1854,7 @@ fn request_histories() -> Result<()> {
                     )),
                     "expected missing trie node {required}: {error:#}"
                 );
+                assert_eq!(range.head(), &parent);
             }
             if let Some(interval) = step.get("Interval") {
                 use metis_execution_stf::{Interval, IntervalAnchor, execute};
