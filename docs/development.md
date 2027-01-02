@@ -202,22 +202,27 @@ The runtime check compares compiled Hub, DepositEscrow and OperationsVault bytec
 
 ### Signature and history fixtures
 
-Use two-space indentation for plain JSON in [spec/testvectors](../spec/testvectors). End new files with a newline. Preserve the exact bytes of existing migration inputs such as `state-delta.json`, whose digest is recorded in the manifest. Four large boundary cases use compact JSON compressed with gzip.
+Use two-space indentation for plain JSON in [spec/testvectors](../spec/testvectors). End new files with a newline. Preserve the exact bytes of existing migration inputs such as `state-delta.json`, whose digest is recorded in the manifest. Large histories use compact JSON compressed with gzip. Examples include the following boundary cases.
 
 - [Maximum transaction count penalty](../spec/testvectors/requests/TestMaximumCountPenalty.json.gz)
+- [FIFO before and after a transaction penalty](../spec/testvectors/requests/TestInvalidTransactionFIFO.json.gz)
+- Maximum-size candidate with the [first](../spec/testvectors/execution-parameters/admission-0.json.gz) or [last](../spec/testvectors/execution-parameters/admission-64.json.gz) transaction rejected
 - [Oversized block](../spec/testvectors/execution-parameters/oversized.json.gz)
 - [Oversized block with an incorrect hash](../spec/testvectors/execution-parameters/oversized-wrong-hash.json.gz)
 - [Stale Open budgets](../spec/testvectors/execution-parameters/stale-open.json.gz)
 
-The refresh script selects signed request histories by Go test name (`requests/Test*.json` and `requests/Test*.json.gz`). The [KeyReveal commitment](../spec/testvectors/requests/key-reveal-commitment.json) has its own generator. Go compares formatted JSON bytes for plain histories and decompressed bytes for gzip histories. To check both formats against the development Genesis after building the contracts, run the following with the export variables unset.
+The [refresh script](../tools/genesis/refresh-history.js) selects Go tests from `requests/Test*.json` and `requests/Test*.json.gz`. It derives the names of `TestInvalidTransactionA` through `TestInvalidTransactionD` from the [independent admission cases](../spec/testvectors/invalid-transaction.json) and runs their common parent `TestInvalidTransaction`. `TestAdmissionAtCandidateLimit` exports both `admission-*.json.gz` files. Register any new generator whose name differs from its outputs and include new execution fixtures in `executionFiles`. The script checks the staging directory for every expected request history and listed execution fixture before replacing approved files. An absent or empty output stops the refresh. The [KeyReveal commitment](../spec/testvectors/requests/key-reveal-commitment.json) has its own generator.
+
+Go compares formatted JSON bytes for plain histories and decompressed bytes for gzip histories. To check both formats against the development Genesis after building the contracts, run the following with the export variables unset.
 
 ```sh
 go test -count=1 ./node -run '^Test(NativePayments|MaximumCountPenalty|ExecutionBlockSize|ExecutionHashArchive|SignedOpenParentBudget)$'
+go test -count=1 -v ./node -run '^Test(InvalidTransaction(Prefix|Ancestor|Funding|FIFO|Reveal|Settlement)?|AdmissionAtCandidateLimit)$'
 cargo test --locked -p metis-protocol --test consensus requests::request_histories -- --exact
-cargo test --locked -p metis-execution-stf --test normal request_histories -- --exact
+cargo test --locked -p metis-execution-stf --test normal -- --exact request_histories maximum_transaction_penalty
 ```
 
-Both Rust tests replay the request and production histories by default. Set `METIS_REQUEST_HISTORY_DIR` for the execution STF test to replay only the histories in a selected directory.
+Both Rust `request_histories` tests replay the request and production histories by default. Set `METIS_REQUEST_HISTORY_DIR` for the execution STF test to replay only the histories in a selected directory.
 
 The offline refresh includes the [mixed production histories](../spec/testvectors/production). To rebuild just those fixtures, run the following after building the contracts. Check the authenticated parent, per-height signature counts and final roots in both implementations before accepting them.
 
