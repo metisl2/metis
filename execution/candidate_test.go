@@ -205,7 +205,7 @@ func TestCandidateTransactions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = json.Unmarshal(data, &vectors); err != nil || len(vectors.Ordering) != 42 || len(vectors.FloorCap) != 2 {
+		if err = json.Unmarshal(data, &vectors); err != nil || len(vectors.Ordering) != 43 || len(vectors.FloorCap) != 2 {
 			t.Fatal(err)
 		}
 		fees := frozen
@@ -321,10 +321,17 @@ func TestCandidateTransactions(t *testing.T) {
 				if !errors.As(err, &fault) || fault.Reason != "sender code" || !errors.Is(err, core.ErrSenderNoEOA) {
 					t.Fatal("sender code must precede fee checks", err)
 				}
+			}
+			gasOverflow := errors.Is(expected, core.ErrGasLimitTooHigh)
+			if gasOverflow || row.First == "fee below base" {
 				reader.cause = nil
 				reader.codeHash = crypto.Keccak256Hash(types.AddressToEIP7702Delegation(receiver))
 				_, err = execution.ExecuteInput(t.Context(), bc, parent, incomplete, header, input, fees)
-				if err == nil || !strings.Contains(err.Error(), "code is not found") || errors.As(err, &fault) {
+				if gasOverflow {
+					if !errors.Is(err, core.ErrGasLimitTooHigh) || !errors.As(err, &fault) || fault.Index != 0 || fault.Reason != row.First {
+						t.Fatalf("gas limit must precede the delegation read: %v", err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), "code is not found") || errors.As(err, &fault) {
 					t.Fatalf("missing delegation code: %v", err)
 				}
 			}

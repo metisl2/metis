@@ -526,12 +526,9 @@ struct TransactionMeter {
 }
 
 impl TransactionMeter {
-    fn check_reservation(&self, block_limit: u64, gas_limit: u64) -> Result<()> {
-        // Amsterdam caps total gas separately from the EIP-7825 execution budget.
-        ensure!(
-            u32::try_from(gas_limit).is_ok(),
-            "transaction total gas limit exceeded"
-        );
+    fn check_reservation(&self, block_limit: u64, gas_limit: u32) -> Result<()> {
+        // Only the execution reservation is capped. State reserves the full limit.
+        let gas_limit = u64::from(gas_limit);
         let execution = gas_limit.min(alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA);
         ensure!(
             execution <= block_limit - self.execution_gas
@@ -976,24 +973,22 @@ mod tests {
             execution_gas: block_limit - 16_777_216,
             ..Default::default()
         };
-        meter.check_reservation(block_limit, 4_294_967_295)?;
-        let err = meter
-            .check_reservation(block_limit, 4_294_967_296)
-            .unwrap_err();
-        assert_eq!(err.to_string(), "transaction total gas limit exceeded");
+        meter.check_reservation(block_limit, u32::MAX)?;
         meter.execution_gas += 1;
-        let err = meter
-            .check_reservation(block_limit, 4_294_967_295)
-            .unwrap_err();
-        assert_eq!(err.to_string(), "block gas limit reached");
+        let err = meter.check_reservation(block_limit, u32::MAX).unwrap_err();
+        assert_eq!(
+            err.downcast::<admission::Fault>()?.0,
+            "block gas limit reached"
+        );
         meter.execution_gas = 0;
         meter.state_gas = block_limit - 4_294_967_295;
-        meter.check_reservation(block_limit, 4_294_967_295)?;
+        meter.check_reservation(block_limit, u32::MAX)?;
         meter.state_gas += 1;
-        let err = meter
-            .check_reservation(block_limit, 4_294_967_295)
-            .unwrap_err();
-        assert_eq!(err.to_string(), "block gas limit reached");
+        let err = meter.check_reservation(block_limit, u32::MAX).unwrap_err();
+        assert_eq!(
+            err.downcast::<admission::Fault>()?.0,
+            "block gas limit reached"
+        );
         Ok(())
     }
 
@@ -1038,7 +1033,7 @@ mod tests {
             }
         }
         let rows = rows["ordering"].as_array().unwrap();
-        assert_eq!(rows.len(), 42);
+        assert_eq!(rows.len(), 43);
         // Authenticate the parent root but withhold just the sender leaf.
         let mut accounts = EthTrie::new(Arc::new(MemoryDB::new(false)));
         let path = keccak256(sender);
@@ -1134,7 +1129,10 @@ mod tests {
                 );
                 let err = admission::admit(&block, 128, &meter, &raw, &mut db).unwrap_err();
                 assert_eq!(err.downcast::<admission::Fault>()?.0, "sender code");
-                // A delegated sender requires proof of its code before fee checks.
+            }
+            // A gas overflow precedes the delegation read. Fee checks require it.
+            let gas_overflow = row["first"] == "transaction total gas limit exceeded";
+            if gas_overflow || row["first"] == "fee below base" {
                 db.put(
                     sender,
                     TrieAccount {
@@ -1144,10 +1142,14 @@ mod tests {
                     },
                 );
                 let err = admission::admit(&block, 128, &meter, &raw, &mut db).unwrap_err();
-                assert!(
-                    !err.is::<admission::Fault>(),
-                    "missing sender code: {err:#}"
-                );
+                if gas_overflow {
+                    assert_eq!(err.downcast::<admission::Fault>()?.0, row["first"]);
+                } else {
+                    assert!(
+                        !err.is::<admission::Fault>(),
+                        "missing sender code: {err:#}"
+                    );
+                }
             }
         }
         Ok(())

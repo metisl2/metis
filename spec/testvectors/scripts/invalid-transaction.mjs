@@ -63,6 +63,7 @@ for (const [name, balance, nonce, gas, tip, cap, first] of [
   ["nonce before gas limit", 200000, 1, 2 ** 32, 1, 2, "nonce"],
   ["nonce before tip", 200000, 1, 65000, 3, 2, "nonce"],
   ["gas limit overflow", 200000, 0, 2 ** 32, 1, 2, "transaction total gas limit exceeded"],
+  ["gas limit before tip", 200000, 0, 2 ** 32, 3, 2, "transaction total gas limit exceeded"],
   ["tip above cap", 200000, 0, 65000, 3, 2, "tip above cap"],
   ["fee below base", 200000, 0, 65000, 0, 0, "fee below base"],
   ["purchase short by one", 130127, 0, 65000, 1, 2, "gas purchase"],

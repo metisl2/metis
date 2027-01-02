@@ -238,11 +238,8 @@ pub(super) fn admit(
         account.nonce == envelope.nonce() && account.nonce != u64::MAX,
         Fault("nonce")
     );
-    let gas = envelope.gas_limit();
-    ensure!(
-        u32::try_from(gas).is_ok(),
-        Fault("transaction total gas limit exceeded")
-    );
+    let gas = u32::try_from(envelope.gas_limit())
+        .map_err(|_| Fault("transaction total gas limit exceeded"))?;
     if account.code_hash != KECCAK_EMPTY {
         ensure!(
             db.get_code_by_hash(&account.code_hash)?.is_eip7702(),
