@@ -117,7 +117,7 @@ func TestRetireCircuitActualNotice(t *testing.T) {
 	}
 	notice := protocol.RecoveryNotice{RecoveryRound: 1, NoticeTime: 50, WindowStart: 52, RevealDeadline: 60, SelectionID: protocol.Hash(selection), AuctionID: protocol.Hash(auction.Selection.AuctionID)}
 	auction.Decision.DecisionWindowStart = notice.WindowStart
-	body, bodyErr := auction.Body()
+	body, bodyErr := auction.Body(r.DAGasPrice)
 	if bodyErr != nil {
 		t.Fatal(bodyErr)
 	}
@@ -197,7 +197,7 @@ func TestCircuitAbsenceEvidence(t *testing.T) {
 	if _, err := BeginCircuit(db, 1, auction.Selection.AuctionID, selection, recovery, 10); err != nil {
 		t.Fatal(err)
 	}
-	body, bodyErr := auction.Body()
+	body, bodyErr := auction.Body(r.DAGasPrice)
 	if bodyErr != nil {
 		t.Fatal(bodyErr)
 	}

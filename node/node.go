@@ -52,10 +52,16 @@ type installedState struct {
 	lastAnchorUpdate time.Time
 }
 
+type consensusStore interface {
+	ethdb.KeyValueStore
+	Path() string
+}
+
 type installedBackend struct {
+	metrics      *telemetry.Node
 	image        *genesis.Image
 	config       *params.ChainConfig
-	cl           *pebble.Database
+	cl           consensusStore
 	el           ethdb.Database
 	trie         *triedb.Database
 	stateDB      ethdb.Database
@@ -85,8 +91,7 @@ type installedView = History
 
 type nodeRuntime struct {
 	historyWrites       func() historyWrites
-	matchedAt           historyWrites // protected by the coordinator
-	metrics             *telemetry.Node
+	matchedAt           historyWrites                                    // protected by the coordinator
 	keyReveals          map[protocol.KeyRevealCommitment]QueuedKeyReveal // protected by coordinator
 	keyRevealCounts     map[uint64]int
 	preferredKeyReveals map[uint64]protocol.KeyRevealCommitment
@@ -213,7 +218,7 @@ func (n *Node) publishInstalledView() error {
 			}
 		}
 		n.runtime.published.Store(&view)
-		if n.runtime.metrics != nil && (previous == nil || previous.head != view.head) {
+		if n.metrics != nil && (previous == nil || previous.head != view.head) {
 			var jailUntil []uint64
 			for _, index := range view.native.Registered {
 				member := view.native.Members[index]
@@ -221,7 +226,7 @@ func (n *Node) publishInstalledView() error {
 					jailUntil = append(jailUntil, member.JailUntil)
 				}
 			}
-			n.runtime.metrics.ObserveRoster(view.head, len(view.native.Registered), jailUntil)
+			n.metrics.ObserveRoster(view.head, len(view.native.Registered), jailUntil)
 		}
 		if n.OnExecutionHead != nil && previous != nil && view.head.E > previous.head.E {
 			n.OnExecutionHead(previous.head.E, view.head.E)
@@ -238,6 +243,11 @@ func (n *Node) publishInstalledView() error {
 }
 
 func (n *History) ExecutionHeight() uint64 { return n.head.E }
+
+func (n *History) RecoverDAPrice(ctx context.Context, h *types.Header) (uint64, error) {
+	n.metrics.ObserveDAPriceFallback(ctx, h)
+	return n.Records().NormalDAPrice(h)
+}
 
 func (n *History) ExecutionChain() execution.Chain {
 	return execution.NewChain(n, storage.NewExecution(n.el, n.cl), n.openExecutionStateContext, n.image.Execution.Number, n.image.Schedule)
@@ -365,11 +375,12 @@ func (c *Coordinator) openNode(ctx context.Context, dir string, image *genesis.I
 func (c *Coordinator) loadNodeState(ctx context.Context, image *genesis.Image, cl *pebble.Database, el ethdb.Database, stateDB ethdb.Database, trieDB *triedb.Database, stateDir string) (*Node, error) {
 	frozen := image.FrozenExecution()
 	backend := &installedBackend{
-		cl: cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
+		metrics: telemetry.From(ctx),
+		cl:      cl, el: el, stateDB: stateDB, trie: trieDB, stateDir: stateDir, image: image, config: image.RuntimeChainConfig(), outboxDomain: frozen.OutboxDomain,
 	}
 	n := &Node{
 		installedBackend: backend,
-		runtime:          &nodeRuntime{coordinator: c, metrics: telemetry.From(ctx)}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
+		runtime:          &nodeRuntime{coordinator: c}, frozen: frozen, verified: make(map[common.Hash]l1source.Anchor),
 	}
 	n.settlement = settlementBackend{
 		current: new(atomic.Pointer[settlementObservation]), onConflict: n.persistSettlementConflict,
@@ -454,7 +465,7 @@ func (n *Node) restore(ctx context.Context) error {
 	}
 	// Restore state at the verified tip without recounting old installations.
 	// CL-only heights carry forward the most recent execution queue.
-	if m := n.runtime.metrics; m != nil {
+	if m := n.metrics; m != nil {
 		m.PendingPenalty.WithLabelValues().Set(float64(n.native.Custody.PendingPenaltyGwei))
 		exported, allocated, err := execution.ReadHubCursors(db, n.frozen.Hub)
 		if err != nil {
@@ -746,7 +757,7 @@ func (n *History) NativeAtHead(h protocol.Head) (state.BidState, error) {
 	return (&consensus.Witness{Parent: h, NativeValues: native.Values, Proof: native.Proof}).NativeParent(n.image)
 }
 
-func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candidate) error {
+func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Candidate, price uint64) error {
 	before, err := n.openExecutionState(n.head.ExecutionRoot)
 	if err != nil {
 		return err
@@ -755,7 +766,7 @@ func (n *installer) archiveVaultFlows(rows ethdb.KeyValueWriter, c *execution.Ca
 	if err != nil {
 		return err
 	}
-	flows, err := chainview.ComputeVaultFlows(n.image, before, after, c.Block, c.Receipts, n.daPrice(), n.native.Custody.PendingPenaltyGwei, c.Rewards, c.ExecutionRequests)
+	flows, err := chainview.ComputeVaultFlows(n.image, before, after, c.Block, c.Receipts, price, n.native.Custody.PendingPenaltyGwei, c.Rewards, c.ExecutionRequests)
 	if err != nil {
 		return err
 	}
@@ -783,10 +794,10 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 		if err := n.archiveKeyReveals(rows, c, next.head.H); err != nil {
 			return err
 		}
-		if err := n.archiveVaultFlows(rows, c); err != nil {
+		if err := n.archiveVaultFlows(rows, c, replay.DAGasPrice); err != nil {
 			return err
 		}
-		if err := storage.ArchiveExecution(rows, c.Block, c.ExecutionRequests, n.daPrice()); err != nil {
+		if err := storage.ArchiveExecution(rows, c.Block, c.ExecutionRequests, replay.DAGasPrice); err != nil {
 			return err
 		}
 	} else if c := next.effect.Opening(); c != nil {
@@ -928,8 +939,10 @@ func (n *Node) restoreHead() error {
 	// Eligibility belongs to the parent at OpenTime. The installed state
 	// may already have changed the roster or jailed the last member.
 	eligible := -1
-	if err = n.working().replayTo(context.Background(), published.H, func(r *protocol.ReplayRecord, next transition) {
-		if n.runtime.metrics != nil && next.head.H == published.H {
+	prices := n.cl.NewBatch()
+	defer prices.Close()
+	if err = n.replayForRecovery(context.Background(), published.H, prices, func(r *protocol.ReplayRecord, next transition) {
+		if n.metrics != nil && next.head.H == published.H {
 			eligible = len(n.native.ActiveSequencerIndices(r.BuildContext().OpenTime))
 		}
 	}); err != nil {
@@ -941,21 +954,49 @@ func (n *Node) restoreHead() error {
 	if n.head != published {
 		return errors.New("stored head differs from replay")
 	}
+	if prices.ValueSize() != 0 {
+		if err := prices.Write(); err != nil {
+			return err
+		}
+	}
 	if eligible >= 0 {
-		n.runtime.metrics.LastEligible.WithLabelValues().Set(float64(eligible))
+		n.metrics.LastEligible.WithLabelValues().Set(float64(eligible))
 	}
 	return nil
-}
-
-func (n *installer) daPrice() uint64 {
-	return n.round().DAPrice()
 }
 
 func (n *Node) frozenExecution() execution.NormalContext {
 	return n.round().FrozenExecution()
 }
 
-func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition)) error {
+// Stage price repairs only for reverified, transaction-bearing NORMALs. The
+// caller commits them after matching the published head or the range endpoint.
+func (n *installer) replayForRecovery(ctx context.Context, height uint64, repairs ethdb.KeyValueWriter, observe func(*protocol.ReplayRecord, transition)) error {
+	store := storage.NewExecution(n.el, n.cl)
+	return n.working().replayTo(ctx, height, func(r *protocol.ReplayRecord, next transition) error {
+		if observe != nil {
+			observe(r, next)
+		}
+		c := next.effect.Block()
+		if c == nil || len(c.Block.Transactions()) == 0 {
+			return nil
+		}
+		hash := c.Block.Hash()
+		price, err := store.BlockDAPrice(hash)
+		if err != nil && !errors.Is(err, storage.ErrDAPriceUnavailable) {
+			return err
+		}
+		if err == nil && price == r.DAGasPrice {
+			return nil
+		}
+		if n.metrics != nil {
+			n.metrics.Logger.Warn("Staging DA price index repair from verified NORMAL", "height", next.head.H, "block", hash, "indexed", price, "verified", r.DAGasPrice, "error", err)
+		}
+		return storage.PutDAPrice(repairs, hash, r.DAGasPrice)
+	})
+}
+
+func (n *workingState) replayTo(ctx context.Context, height uint64, observe func(*protocol.ReplayRecord, transition) error) error {
 	for n.head.H < height {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -973,7 +1014,9 @@ func (n *workingState) replayTo(ctx context.Context, height uint64, observe func
 		}
 		next.native.Tree.EndTrace()
 		if observe != nil {
-			observe(r, next)
+			if err := observe(r, next); err != nil {
+				return fmt.Errorf("restore height %d: %w", next.head.H, err)
+			}
 		}
 		n.advance(next)
 	}
@@ -1004,11 +1047,14 @@ func (n *History) replayedNode(ctx context.Context, height uint64) (_ *workingSt
 	if n.base != nil && height < n.base.Head.H {
 		return nil, execution.HistoryUnavailable("CL ledger", "H", n.base.Head.H)
 	}
-	var observe func(*protocol.ReplayRecord, transition)
+	var observe func(*protocol.ReplayRecord, transition) error
 	if m := telemetry.From(ctx); m != nil {
 		start := time.Now()
 		var verified uint64
-		observe = func(*protocol.ReplayRecord, transition) { verified++ }
+		observe = func(*protocol.ReplayRecord, transition) error {
+			verified++
+			return nil
+		}
 		defer func() {
 			m.LedgerHeights.WithLabelValues().Add(float64(verified))
 			m.LedgerReplay.WithLabelValues(telemetry.Result(retErr)).Observe(time.Since(start).Seconds())

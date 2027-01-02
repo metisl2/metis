@@ -42,11 +42,15 @@ type productionSSZ = dynssz.Union[struct {
 type resultBodySSZ struct {
 	Context    BuildContext
 	Production productionSSZ
+	DAGasPrice uint64
 }
 
 // ResultBody holds one unsigned production. The SSZ union never reaches
 // execution and a validator build cannot carry a stray auction field.
-type ResultBody struct{ producer production }
+type ResultBody struct {
+	producer   production
+	DAGasPrice uint64
+}
 
 type production interface{ buildContext() BuildContext }
 
@@ -85,12 +89,12 @@ func (b ResultBody) Decision() AuctionDecision {
 	a, _ := b.Auction()
 	return a.Decision
 }
-func (v ValidatorBuild) Body() ResultBody { return ResultBody{v} }
-func (a AuctionBuild) Body() (ResultBody, error) {
+func (v ValidatorBuild) Body(price uint64) ResultBody { return ResultBody{v, price} }
+func (a AuctionBuild) Body(price uint64) (ResultBody, error) {
 	if _, err := a.Decision.KeyRevealFault(); err != nil {
 		return ResultBody{}, err
 	}
-	return ResultBody{a}, nil
+	return ResultBody{a, price}, nil
 }
 
 // ValidatorBuild carries no auction authorization, even for a zero-price Bid.
@@ -118,11 +122,11 @@ func (r *Record) BuildContext() BuildContext { return productionContext(r.Valida
 func (b ResultBody) wire() (resultBodySSZ, error) {
 	switch p := b.producer.(type) {
 	case ValidatorBuild:
-		return resultBodySSZ{p.Context, productionSSZ{Variant: ValidatorSelector, Data: ValidatorProduction{p.Payload}}}, nil
+		return resultBodySSZ{p.Context, productionSSZ{Variant: ValidatorSelector, Data: ValidatorProduction{p.Payload}}, b.DAGasPrice}, nil
 	case AuctionBuild:
 		o := p.Open
 		a := AuctionProduction{o.Attempt, o.BidDeadline, o.SelectionDeadline, o.RevealWindow, p.Winner.Bid, p.Winner.Descriptor, p.Selection, p.Decision.DecisionWindowStart, p.Decision.Predicate, p.Decision.Evidence}
-		return resultBodySSZ{o.Context(), productionSSZ{Variant: AuctionSelector, Data: a}}, nil
+		return resultBodySSZ{o.Context(), productionSSZ{Variant: AuctionSelector, Data: a}, b.DAGasPrice}, nil
 	default:
 		return resultBodySSZ{}, errProduction
 	}
@@ -213,13 +217,13 @@ func ReconstructReplay(header ResultHeader, body ResultBody, input []byte) (Repl
 			return r, auth, err
 		}
 		winner = a.Selection.WinningBid
-		body = ResultBody{a}
+		body.producer = a
 	} else if body.IsValidator() && CommitResult(header.Kind) == Normal {
 		payload, err = c.ValidatorPayload(input)
 		if err != nil {
 			return r, auth, err
 		}
-		body = ValidatorBuild{Context: c, Payload: payload}.Body()
+		body = ValidatorBuild{Context: c, Payload: payload}.Body(body.DAGasPrice)
 	} else {
 		return r, auth, errProduction
 	}
@@ -269,9 +273,9 @@ func (w *resultBodySSZ) decode() (ResultBody, error) {
 			Selection: data.Selection,
 			Decision:  AuctionDecision{Predicate: data.Predicate, DecisionWindowStart: data.DecisionWindowStart, Evidence: data.Evidence},
 		}
-		return a.Body()
+		return a.Body(w.DAGasPrice)
 	case ValidatorProduction:
-		return ValidatorBuild{c, data.Payload}.Body(), nil
+		return ValidatorBuild{c, data.Payload}.Body(w.DAGasPrice), nil
 	default:
 		return ResultBody{}, errProduction
 	}

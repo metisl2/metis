@@ -201,6 +201,7 @@ pub enum Production {
 pub struct ResultBody {
     pub context: BuildContext,
     pub production: Production,
+    pub da_gas_price: u64,
 }
 #[derive(Clone, Debug, Decode, Encode, TreeHash)]
 pub struct Header {
@@ -301,10 +302,12 @@ impl ssz::Decode for ResultBody {
         let mut builder = ssz::SszDecoderBuilder::new(bytes);
         builder.register_type::<BuildContext>()?;
         builder.register_type::<Production>()?;
+        builder.register_type::<u64>()?;
         let mut decoder = builder.build()?;
         let body = Self {
             context: decoder.decode_next()?,
             production: decoder.decode_next()?,
+            da_gas_price: decoder.decode_next()?,
         };
         body.key_reveal_fault()
             .map_err(|err| ssz::DecodeError::BytesInvalid(err.to_string()))?;
@@ -568,12 +571,13 @@ impl ReplayInputs {
     }
 
     // ReplayInputs has offsets for the body and original input. ResultBody
-    // has an offset and a union selector for Production.
+    // has a Production offset, the fixed price and a union selector.
     fn framing_bytes() -> usize {
         use ssz::Encode;
         Header::ssz_fixed_len()
             + 2 * ssz::BYTES_PER_LENGTH_OFFSET
             + BuildContext::ssz_fixed_len()
+            + u64::ssz_fixed_len()
             + ssz::BYTES_PER_LENGTH_OFFSET
             + ssz::BYTES_PER_UNION_SELECTOR
     }

@@ -133,11 +133,11 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
     // A single raw Segment can exceed the signature download page size.
     // Each Validator is NORMAL, so each successor opens its parent EL root.
     let mut long = vec![first[7].clone()];
-    let first_time = u64::from_le_bytes(long[0][337..345].try_into()?);
+    let first_time = u64::from_le_bytes(long[0][345..353].try_into()?);
     for i in 1..=1024u64 {
         let mut next = rows[11].clone();
         let t = first_time + i;
-        for offset in [65, 73, 185] {
+        for offset in [65, 73, 193] {
             next[offset..offset + 8].copy_from_slice(&t.to_le_bytes());
         }
         long.push(next);
@@ -153,7 +153,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
     visit_proven_stream(
         &bytes(&v["frames"]["valid"]),
         genesis_published(),
-        1632,
+        1648,
         |r, _| {
             assert_eq!(r.as_ssz_bytes(), bytes(&v["ssz"][count]));
             count += 1;
@@ -304,8 +304,8 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         let (probe, decode_error) = match name {
             "same" => (bytes(&v["frames"]["invalid"]["checksum"]), "frame checksum"),
             "split" => {
-                // Zero the second record length after the first 429-byte body.
-                let offset = 4 + 22 + 429 + 22;
+                // Zero the second record length after the first 437-byte body.
+                let offset = 4 + 22 + 437 + 22;
                 stream[offset..offset + 4].fill(0);
                 (stream, "invalid record extent")
             }
@@ -327,7 +327,7 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
         a[265..273].copy_from_slice(&(8u64 << 20).to_le_bytes());
         b[81..89].copy_from_slice(&(8u64 << 20).to_le_bytes());
         for row in [&mut a, &mut b] {
-            row.resize(row.len() + (8 << 20) - 808, 0);
+            row.resize(row.len() + (8 << 20) - 816, 0);
         }
         b.resize(b.len() + n, 0);
         let mut calls = 0;
@@ -354,13 +354,13 @@ fn compact_projection_and_limits() -> anyhow::Result<()> {
     a[265..273].copy_from_slice(&(8u64 << 20).to_le_bytes());
     b[81..89].copy_from_slice(&(8u64 << 20).to_le_bytes());
     a.resize(a.len() + (8 << 20), 0);
-    b.resize(b.len() + (8 << 20) - 2 * 808, 0);
+    b.resize(b.len() + (8 << 20) - 2 * 816, 0);
     let mut lengths = Vec::new();
     visit_proven_stream(&none(&[a.clone(), b]), synthetic, usize::MAX, |r, _| {
         lengths.push(r.ssz_bytes_len() + 4);
         Ok(())
     })?;
-    assert_eq!(lengths, [(8 << 20) + 808, (8 << 20) - 808]);
+    assert_eq!(lengths, [(8 << 20) + 816, (8 << 20) - 816]);
     a.push(0);
     assert_eq!(
         visit_proven_stream(&none(&[a]), synthetic, usize::MAX, |_, _| panic!(
@@ -431,7 +431,7 @@ fn compact_batch_statement_budget() -> anyhow::Result<()> {
         let mut m = base.clone();
         m.encoded_length = stream.len() as u64;
         m.blob_hashes_root = blob_hash_root(&hashes);
-        for limit in [1631, 1632] {
+        for limit in [1647, 1648] {
             let mut calls = 0;
             let result = m.bind_replay(
                 m.id(),
@@ -447,7 +447,7 @@ fn compact_batch_statement_budget() -> anyhow::Result<()> {
                     Ok(())
                 },
             );
-            if limit == 1631 {
+            if limit == 1647 {
                 assert_eq!(
                     result.unwrap_err().downcast_ref::<BatchBudgetError>(),
                     Some(&BatchBudgetError::Expanded)
@@ -639,7 +639,7 @@ fn published_segment_and_pair_match_go_blobs() -> anyhow::Result<()> {
     ))?;
     let m: metis_da_blob::manifest::BatchManifest = serde_json::from_value(v["Manifest"].clone())?;
     let mut range = m.clone();
-    range.end_height = 63_293;
+    range.end_height = 62_345;
     metis_da_blob::manifest::ReplayAccumulator::new(&range)?;
     range.end_height += 1;
     assert_eq!(

@@ -448,6 +448,7 @@ fn replay_history(steps: &[(&str, u8, u8, u64, u64)], source: bool, case: Networ
                 .unwrap();
             native.price(parent)
         };
+        assert_eq!(r.body.da_gas_price, da_price);
         let planned = if live && h > 2 {
             second.as_ref().filter(|a| {
                 a.value_root(&authority, version).unwrap() == o.publication_plan

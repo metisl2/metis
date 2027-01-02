@@ -33,6 +33,79 @@ type sourceFeeVector struct {
 	TotalFees                    [2]hexutil.Uint64
 }
 
+func assertSingleTxReceipts(t *testing.T, client *gethrpc.Client, want *metisrpc.FeeReceipt, phase string) {
+	t.Helper()
+	var tx *metisrpc.FeeReceipt
+	if err := client.CallContext(t.Context(), &tx, "eth_getTransactionReceipt", want.TransactionHash); err != nil || !reflect.DeepEqual(tx, want) {
+		t.Fatalf("%s transaction receipt: %+v, %v", phase, tx, err)
+	}
+	ref := gethrpc.BlockNumberOrHashWithHash(want.BlockHash, true)
+	var block []*metisrpc.FeeReceipt
+	if err := client.CallContext(t.Context(), &block, "eth_getBlockReceipts", ref); err != nil || !reflect.DeepEqual(block, []*metisrpc.FeeReceipt{want}) {
+		t.Fatalf("%s block receipts: %+v, %v", phase, block, err)
+	}
+}
+
+func assertReceiptRPCError(t *testing.T, client *gethrpc.Client, receipt *metisrpc.FeeReceipt, code int, message string) {
+	t.Helper()
+	for _, call := range []struct {
+		method string
+		arg    common.Hash
+	}{
+		{"eth_getTransactionReceipt", receipt.TransactionHash},
+		{"eth_getBlockReceipts", receipt.BlockHash},
+	} {
+		var got json.RawMessage
+		err := client.CallContext(t.Context(), &got, call.method, call.arg)
+		rpcErr, ok := errors.AsType[gethrpc.Error](err)
+		if !ok || rpcErr.ErrorCode() != code || err.Error() != message {
+			t.Fatalf("%s returned %s, %v, want %d %q", call.method, got, err, code, message)
+		}
+	}
+}
+
+func checkReceiptCommitment(t *testing.T, n *Node, client *gethrpc.Client, head protocol.Head, want *metisrpc.FeeReceipt) {
+	t.Helper()
+	priceKey := archivedDAPriceKey(want.BlockHash)
+	price, err := n.cl.Get(priceKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := storage.CommitKey(head.H)
+	id, err := n.cl.Get(key)
+	if err != nil || !bytes.Equal(id, head.BlockID[:]) {
+		t.Fatal("unexpected installed commitment", err)
+	}
+	t.Cleanup(func() {
+		if err := errors.Join(n.cl.Put(key, id), n.cl.Put(priceKey, price)); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := errors.Join(n.cl.Delete(priceKey), n.cl.Delete(key)); err != nil {
+		t.Fatal(err)
+	}
+	if head == n.Head() {
+		assertSingleTxReceipts(t, client, want, "pinned CommonHead without CommitKey")
+		return
+	}
+	assertReceiptRPCError(t, client, want, -32001, "historical DA price unavailable")
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"short", id[1:]},
+		// Truncating to the last 32 bytes would silently accept this row.
+		{"long_with_correct_suffix", append([]byte{0xff}, id...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := n.cl.Put(key, tc.raw); err != nil {
+				t.Fatal(err)
+			}
+			assertReceiptRPCError(t, client, want, -32000, "invalid installed BlockID length")
+		})
+	}
+}
+
 func TestSourceUpdateFees(t *testing.T) {
 	t.Parallel()
 
@@ -150,7 +223,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		if height >= firstFeeHeight {
 			check := &cases[height-firstFeeHeight]
 			publishes := record.Open.PublicationPlan != signed.source.parentRoot
-			if signed.source.parent.Number != check.parentAnchor || publishes != check.publishes {
+			if inputs.DAGasPrice != check.price || signed.source.parent.Number != check.parentAnchor || publishes != check.publishes {
 				t.Fatalf("H%d has unexpected parent or publication plan", height)
 			}
 			if output != "" {
@@ -213,7 +286,7 @@ func TestSourceUpdateFees(t *testing.T) {
 		if err := client.CallContext(t.Context(), &receipt, "eth_getTransactionReceipt", check.txHash); err != nil {
 			t.Fatal(err)
 		}
-		recovered, err := metisrpc.ReadReceipt(unsigned.ExecutionChain(), check.txHash)
+		recovered, err := metisrpc.ReadReceipt(t.Context(), unsigned.ExecutionChain(), check.txHash)
 		if err != nil || !reflect.DeepEqual(recovered, receipt) {
 			t.Fatalf("H%d unsigned recovery receipt differs from signed RPC: %v", height, err)
 		}
@@ -232,6 +305,9 @@ func TestSourceUpdateFees(t *testing.T) {
 		if execution.Cmp(new(big.Int).SetUint64(uint64(vector.TotalFees[i]))) != 0 {
 			t.Fatalf("H%d total network fee differs from the shared vector", height)
 		}
+		t.Run("receipt_commitment/H"+strconv.Itoa(height), func(t *testing.T) {
+			checkReceiptCommitment(t, signed, client, *check.head, receipt)
+		})
 	}
 
 	if output != "" {
@@ -259,7 +335,6 @@ func TestSourceUpdateFees(t *testing.T) {
 
 	t.Run("historical_fee_rpc", func(t *testing.T) {
 		check := cases[0]
-		ref := gethrpc.BlockNumberOrHashWithHash(check.head.ExecutionHash, true)
 		key := archivedDAPriceKey(check.head.ExecutionHash)
 		price, err := signed.cl.Get(key)
 		if err != nil {
@@ -271,45 +346,41 @@ func TestSourceUpdateFees(t *testing.T) {
 			}
 		})
 		var want *metisrpc.FeeReceipt
-		if err := client.CallContext(t.Context(), &want, "eth_getTransactionReceipt", check.txHash); err != nil || want == nil {
-			t.Fatal("missing baseline RPC receipt", err)
+		if err := client.CallContext(t.Context(), &want, "eth_getTransactionReceipt", check.txHash); err != nil || want == nil ||
+			want.TransactionHash != check.txHash || want.BlockHash != check.head.ExecutionHash {
+			t.Fatal("invalid baseline RPC receipt", err)
 		}
 		for _, tc := range []struct {
 			name string
 			edit func() error
 		}{
 			{"missing", func() error { return signed.cl.Delete(key) }},
-			{"invalid", func() error { return signed.cl.Put(key, []byte{1}) }},
+			{"short", func() error { return signed.cl.Put(key, []byte{1}) }},
+			{"long", func() error { return signed.cl.Put(key, make([]byte, 9)) }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				if err := tc.edit(); err != nil {
 					t.Fatal(err)
 				}
-				for _, call := range []struct {
-					method string
-					arg    common.Hash
-				}{
-					{"eth_getTransactionReceipt", check.txHash},
-					{"eth_getBlockReceipts", check.head.ExecutionHash},
-				} {
-					var got json.RawMessage
-					err := client.CallContext(t.Context(), &got, call.method, call.arg)
-					code, ok := errors.AsType[gethrpc.Error](err)
-					if !ok || code.ErrorCode() != -32001 || err.Error() != "historical DA price unavailable" {
-						t.Fatalf("%s returned %s, %v", call.method, got, err)
-					}
+				assertSingleTxReceipts(t, client, want, "authenticated fallback")
+				replayKey := storage.ReplayKey(check.head.H)
+				original, err := signed.cl.Get(replayKey)
+				if err != nil {
+					t.Fatal(err)
 				}
+				if err := signed.cl.Delete(replayKey); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := signed.cl.Put(replayKey, original); err != nil {
+						t.Error(err)
+					}
+				})
+				assertReceiptRPCError(t, client, want, -32001, "historical DA price unavailable")
 				if err := signed.cl.Put(key, price); err != nil {
 					t.Fatal(err)
 				}
-				var tx *metisrpc.FeeReceipt
-				var block []*metisrpc.FeeReceipt
-				if err := client.CallContext(t.Context(), &tx, "eth_getTransactionReceipt", check.txHash); err != nil || !reflect.DeepEqual(tx, want) {
-					t.Fatalf("transaction receipt after restoring the price: %+v, %v", tx, err)
-				}
-				if err := client.CallContext(t.Context(), &block, "eth_getBlockReceipts", ref); err != nil || !reflect.DeepEqual(block, []*metisrpc.FeeReceipt{want}) {
-					t.Fatalf("block receipts after restoring the price: %+v, %v", block, err)
-				}
+				assertSingleTxReceipts(t, client, want, "restored index")
 			})
 		}
 		var unknown json.RawMessage

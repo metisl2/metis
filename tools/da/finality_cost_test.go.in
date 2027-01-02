@@ -51,7 +51,7 @@ func matchedHistory(t *testing.T, n *Node, count int) []protocol.Head {
 	for i := range heads {
 		heads[i] = n.head
 		auction.Open.Parent, auction.Open.Height = n.head, n.head.H+1
-		r.ResultBody, err = auction.Body()
+		r.ResultBody, err = auction.Body(r.DAGasPrice)
 		if err != nil {
 			t.Fatal(err)
 		}

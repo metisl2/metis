@@ -42,10 +42,10 @@ func TestResultBodyVectors(t *testing.T) {
 	}
 	var vectors struct {
 		Valid []struct {
-			Kind      uint8
-			Start     uint64
-			SSZ, Root string
-			BlockID   string `json:"block_id"`
+			Kind         uint8
+			Start, Price uint64
+			SSZ, Root    string
+			BlockID      string `json:"block_id"`
 		}
 		Invalid map[string]string
 	}
@@ -62,7 +62,7 @@ func TestResultBodyVectors(t *testing.T) {
 		if err := body.UnmarshalSSZ(raw); err != nil {
 			t.Fatal(err)
 		}
-		if body.BuildContext().ExecutionTime != v.Start || body.BuildContext().ValidatorKeyID != protocol.Hash(hash(1)) {
+		if body.DAGasPrice != v.Price || body.BuildContext().ExecutionTime != v.Start || body.BuildContext().ValidatorKeyID != protocol.Hash(hash(1)) {
 			t.Fatal("decoded different Result fields")
 		}
 		actual, err := body.MarshalSSZ()

@@ -31,7 +31,7 @@ func headAfterPublicDelivery(t *testing.T, img *genesis.Image, history string, d
 	t.Helper()
 	branch, install := deliveryFork(t, img, history, delivery)
 	install(publicTx)
-	priced, err := branch.ExecutionChain().BlockFeeReceipts(branch.CurrentHeader())
+	priced, err := branch.ExecutionChain().BlockFeeReceipts(t.Context(), branch.CurrentHeader())
 	if err != nil || len(priced) != 1 || priced[0].Receipt.TxHash != publicHash {
 		t.Fatal("expected only the public delivery at restart", err)
 	}
@@ -82,7 +82,7 @@ func deliveryFork(t *testing.T, img *genesis.Image, history string, delivery *pr
 		if err = restartNode.Import(ctx, block); err != nil {
 			t.Fatal(err)
 		}
-		priced, err := restartNode.ExecutionChain().BlockFeeReceipts(restartNode.CurrentHeader())
+		priced, err := restartNode.ExecutionChain().BlockFeeReceipts(t.Context(), restartNode.CurrentHeader())
 		if err != nil || len(priced) != len(transactions) {
 			t.Fatal("missing delivery receipts", err)
 		}

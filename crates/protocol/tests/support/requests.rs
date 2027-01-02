@@ -1891,9 +1891,9 @@ fn request_histories() {
                     (u64::from(recovery_case == 4), 2)
                 );
                 let (kind, size, payload) = match recovery_case {
-                    3 => (1, 947946, 936576),
-                    4 => (2, 11370, 0),
-                    _ => (3, 1059946, 1048576),
+                    3 => (1, 947954, 936576),
+                    4 => (2, 11378, 0),
+                    _ => (3, 1059954, 1048576),
                 };
                 assert_eq!(
                     (

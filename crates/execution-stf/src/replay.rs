@@ -27,7 +27,8 @@ pub struct ReplayContext<'a> {
     pub updated_source: Option<[u8; 32]>,
     pub projection: Option<&'a [u8; 192]>,
     pub origin_storage_root: Option<B256>,
-    pub da_price: u64,
+    /// Parent anchor authenticated by the source history, before any UPDATE.
+    pub published: &'a Anchor,
 }
 
 /// Replay a signed result from the common head. The request opening supplied
@@ -151,6 +152,11 @@ impl<'a> ReplayWitness<'a> {
         ensure!(
             record.body.context.publication_plan == context.publication_plan.0,
             "signed source context mismatch"
+        );
+        let da_price = native.price(context.published);
+        ensure!(
+            record.body.da_gas_price == da_price,
+            "result DA gas price differs from authenticated parent"
         );
         record.body.context.protocol_version.rules()?;
         let expected_gas = native.execution().next_gas_limit(prev.gas_limit)?;
@@ -309,7 +315,7 @@ impl<'a> ReplayWitness<'a> {
                 execution_hash: candidate_hash,
                 chain_id: context.chain_id,
                 execution_genesis: context.execution_genesis,
-                da_price: context.da_price,
+                da_price,
                 penalty_gwei,
                 projection: context.projection,
                 origin_storage_root: context.origin_storage_root,
@@ -607,7 +613,6 @@ impl RangeReplay {
             "unexpected replay schedule network"
         );
         let replay = ReplayWitness::open(&self.head, schedule, witness)?;
-        let da_price = replay.native.price(&self.published);
         let parent = self
             .published
             .value_root(self.authority.as_json(), self.published_auth_version)?;
@@ -660,7 +665,7 @@ impl RangeReplay {
                 updated_source: (parent != plan).then_some(plan),
                 projection: (self.applied != Applied::Root(parent)).then_some(&projection),
                 origin_storage_root: self.origin_storage_root,
-                da_price,
+                published: &self.published,
             },
             input,
             signed,

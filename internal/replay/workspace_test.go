@@ -116,7 +116,7 @@ func TestUnsignedReplayWorkspace(t *testing.T) {
 			substituted := inputs[0]
 			edited, _ := substituted.Auction()
 			edited.Winner.Bid.SequencerKeyID[0] ^= 1
-			body, editErr := edited.Body()
+			body, editErr := edited.Body(substituted.DAGasPrice)
 			if editErr != nil {
 				t.Fatal(editErr)
 			}

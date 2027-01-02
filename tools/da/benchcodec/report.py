@@ -1,5 +1,6 @@
 """Check the paired runs, then print per-Batch and per-workload measurements."""
 
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -10,7 +11,12 @@ import sys
 spec = json.loads((Path(__file__).resolve().parents[3] / "spec/da-proven-replay.json").read_text())
 limits = spec["batchStream"]
 packing = spec["blobPacking"]
-root = Path(sys.argv[1])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("run", type=Path)
+parser.add_argument("--compact-baseline", action="store_true",
+                    help="compare two CompactRecord implementations on the same signed inputs")
+args = parser.parse_args()
+root = args.run
 old, new = root / "old", root / "new"
 if not __debug__:
     raise SystemExit("Enable Python assertions to verify the measurements.")
@@ -105,7 +111,10 @@ for path in (old, new):
     projection = {}
     records[path] = {}
     for row in rows(path / "heights.csv"):
-        assert row["wire"] == row["canonical"] if path == old else row["wire"] <= row["canonical"] - 177
+        if path == old and not args.compact_baseline:
+            assert row["wire"] == row["canonical"]
+        else:
+            assert row["wire"] <= row["canonical"] - 177
         assert row["recordPermutations"] == (44 + row["canonical"]) // 136 + 1
         h = (row["sample"], row["mode"], row["height"])
         assert h not in projection
@@ -154,7 +163,10 @@ for name, trial in data["old"].items():
         assert a["end"] == b["end"] and a["R"] == b["R"]
         assert len(a["segments"].split(";")) == len(b["segments"].split(";")) == a["heights"]
         assert a["permutations"] == b["permutations"]
-        if a["sample"] in samples:
+        if args.compact_baseline:
+            # Fixed partitions of the same compact format have identical raw extents.
+            assert b["Q"] == a["Q"], name
+        elif a["sample"] in samples:
             assert b["L"] < a["L"], name
 
 
@@ -163,7 +175,8 @@ def builder_bytes(label):
                if s[0]["mode"] == "builder" and s[0]["sample"] in samples)
 
 
-assert builder_bytes("new") < builder_bytes("old")
+if not args.compact_baseline:
+    assert builder_bytes("new") < builder_bytes("old")
 
 writer = csv.writer(sys.stdout, lineterminator="\n")
 metrics = [k for k in next(iter(data["old"].values()))[0] if k not in fixed]

@@ -59,7 +59,7 @@ try {
     METIS_PRODUCTION_EXPORT: "",
     METIS_FULL_KEY_EXPIRY: "",
   };
-  const outputs = ["genesis_state.json"];
+  const outputs = ["genesis_state.json", "schedule-history.json", "predeploy-fork.json"];
   const rebuild = process.argv.includes("--offline");
   for (const [name, scenario, variable] of [
     ["normal", "TestIndependentHistory", "METIS_HISTORY_EXPORT"],
@@ -155,6 +155,8 @@ try {
           "TestPenaltyTransitionExport",
           "TestParentBeforeNormalExport",
           "TestScheduledHubBacklog",
+          "TestInstalledScheduleExtension",
+          "TestPredeployForkHistory",
         ].join("|") +
         ")$",
     ],
@@ -165,6 +167,9 @@ try {
         METIS_PRODUCTION_EXPORT: join(work, "production"),
         METIS_REENTRY_EXPORT: work,
         METIS_MAX_RECORD_BLOBS: maximumBlobs,
+        METIS_COMPACT_EXPORT: work,
+        METIS_SCHEDULE_HISTORY_EXPORT: work,
+        METIS_PREDEPLOY_FORK_EXPORT: work,
         METIS_EXECUTION_VECTOR_EXPORT: work,
         METIS_FULL_BLOCK_EXPORT: join(work, blocks[0]),
         METIS_STATE_BLOCK_EXPORT: join(work, blocks[1]),
@@ -191,11 +196,18 @@ try {
     const sourceFees = "source-update-fees.json";
     execFileSync(
       "go",
-      ["test", "-count=1", "./node", "-run", "^Test(SourceUpdateFees|FullOriginQueueAndMinBond)$"],
+      [
+        "test",
+        "-count=1",
+        "./node",
+        "-run",
+        "^Test(SourceUpdateFees|HistoricalDAPrice|FullOriginQueueAndMinBond)$",
+      ],
       {
         env: {
           ...env,
           METIS_SOURCE_FEES_EXPORT: join(work, sourceFees),
+          METIS_PRICE_EXPORT: work,
           METIS_COMBINED_EXPORT: combined,
         },
         stdio: "inherit",
@@ -242,6 +254,7 @@ try {
     );
   }
   if (rebuild) {
+    copyFileSync(join(work, "price-history.json.gz"), join(vectors, "da/price-history.json.gz"));
     cpSync(join(witnessExport, "origin-interval"), join(vectors, "origin-interval"), {
       recursive: true,
     });
@@ -265,6 +278,7 @@ try {
     copyFileSync(join(work, file), join(vectors, "execution-parameters", file));
   }
   copyFileSync(join(work, "reentry.blob.gz"), join(vectors, "da/reentry.blob.gz"));
+  copyFileSync(join(work, "scheduled.json"), join(vectors, "da/scheduled.json"));
   copyFileSync(maximumBlobs, join(vectors, "da/maximum-record-blobs.json"));
   for (const name of blocks) {
     const destination = join(vectors, name);

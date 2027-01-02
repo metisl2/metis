@@ -448,11 +448,11 @@ fn expanded_batch_span_is_independent_of_download_limits() -> Result<()> {
         }
         Ok(())
     })?;
-    assert_eq!(shortest.expect("missing NO_REVEAL sample"), 804);
-    let minimum = 185 + 8 + 292 + 4 + 1 + 32;
+    assert_eq!(shortest.expect("missing NO_REVEAL sample"), 812);
+    let minimum = 185 + 8 + 292 + 4 + 8 + 1 + 32;
     assert_eq!(minimum, ReplayInputs::minimum_ssz_bytes());
     let limit = (MAX_BATCH_BYTES - 8) / (4 + minimum);
-    assert!(limit > 1024);
+    assert_eq!(limit, 62_345);
     // Exercise metadata admission only. The record and Blob checks still
     // require actual signed history and matching authenticated carriers.
     m.encoded_length = MAX_BATCH_BYTES as u64;

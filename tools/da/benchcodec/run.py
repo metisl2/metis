@@ -1,6 +1,7 @@
 """Measure the two checked-out implementations with identical test drivers."""
 
 from contextlib import contextmanager
+import gzip
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -61,6 +63,16 @@ def rust_driver(root):
             test.unlink()
 
 
+def local_records(directory):
+    # mixedRecords and pairFixtureRecords read each checkout's own archives.
+    # The remaining samples come from the shared VECTORS directory.
+    with tarfile.open(directory / "consensus-history.tar.gz") as history:
+        records = [history.extractfile(f"{h}.ssz").read() for h in range(1, 6)]
+    with gzip.open(directory / "da/pair/source.ssz.gz") as pair:
+        records.append(pair.read())
+    return records
+
+
 def compile_tests(root, dest):
     dest.mkdir(parents=True, exist_ok=False)
     with go_driver(root) as command:
@@ -98,6 +110,10 @@ if sys.argv[1:2] == ["--check"]:
 
 old, new, output = (Path(arg).resolve() for arg in sys.argv[1:])
 vectors = (new if adapter_for(new) == "current" else old) / "spec/testvectors"
+
+
+if local_records(old / "spec/testvectors") != local_records(new / "spec/testvectors"):
+    raise SystemExit("Signed histories differ. Use two revisions with the same ResultBody layout and signed inputs.")
 
 
 for label, root in [("old", old), ("new", new)]:

@@ -441,6 +441,7 @@ func (n *Auction) produceAuction(ctx context.Context, clock Clock, validator *ro
 	if err = clock.WaitUntil(ctx, max(o.ExecutionTime, n.Head.Time+o.Pacing)); err != nil {
 		return nil, err
 	}
+	r.DAGasPrice = n.DAPrice()
 	r.Decision.DecisionWindowStart = r.Recovery.WindowStart(r.Selection)
 	r.Header.Time = clock.Now()
 	if r.Header.Time < observedAt {

@@ -241,7 +241,7 @@ func TestPublicHistorySources(t *testing.T) {
 		local.syncSources(t.Context(), []peer.ID{id}, newSyncSchedule())
 		checkStatus(blockedHistory, before, id)
 	}
-	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "observer", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

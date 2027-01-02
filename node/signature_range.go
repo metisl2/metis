@@ -869,7 +869,11 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 			samples = append(samples, sampleProduction(r, work.native, next, work.frozen.Escrow, work.source.parentRoot))
 		}
 	}
-	if err := work.restoreRangeProgress(ctx, j.EndHeight, collect); err != nil {
+	// A resumed prefix is already archived. Publish its index repairs in
+	// the same batch as the range coverage and the new CommonHead.
+	batch := n.cl.NewBatch()
+	defer batch.Close()
+	if err := work.restoreRangeProgress(ctx, j.EndHeight, batch, collect); err != nil {
 		return err
 	}
 	for work.head.H < intent.StagedThrough {
@@ -890,8 +894,6 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	if err := work.checkInstalled(work.head); err != nil {
 		return err
 	}
-	batch := n.cl.NewBatch()
-	defer batch.Close()
 	if err := n.indexRangeCoverage(batch, j, &intent); err != nil {
 		return err
 	}
@@ -916,7 +918,7 @@ func (n *Node) finishEvidenceRange(ctx context.Context, intent rangeInstallInten
 	return nil
 }
 
-func (work *installer) restoreRangeProgress(ctx context.Context, end uint64, collect func(*protocol.ReplayRecord, transition)) error {
+func (work *installer) restoreRangeProgress(ctx context.Context, end uint64, repairs ethdb.KeyValueWriter, collect func(*protocol.ReplayRecord, transition)) error {
 	has, err := work.cl.Has([]byte(rangeProgressKey))
 	if err != nil {
 		return err
@@ -933,9 +935,7 @@ func (work *installer) restoreRangeProgress(ctx context.Context, end uint64, col
 		if h <= work.head.H || h > end {
 			return errors.New("invalid signature progress height")
 		}
-		if err := work.working().replayTo(ctx, h, collect); err != nil {
-			return err
-		}
+		return work.replayForRecovery(ctx, h, repairs, collect)
 	}
 	return nil
 }

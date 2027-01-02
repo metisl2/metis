@@ -110,17 +110,12 @@ fn signed_normal_vector() {
     let winner = record.body.auction().unwrap().bid.id();
     assert_eq!(record.body.auction().unwrap().selection.winning_bid, winner);
     assert_eq!(record.body.tree_hash_root().0, record.header.body_root);
-    fn priced_body(wire: Vec<u8>, offset: usize) -> Vec<u8> {
-        let mut legacy = wire[..128].to_vec();
-        legacy.extend_from_slice(&224u64.to_le_bytes());
-        legacy.extend_from_slice(&wire[128..]);
-        let old_offset = offset + 8;
-        legacy[old_offset..old_offset + 4]
-            .copy_from_slice(&((old_offset + 4) as u32).to_le_bytes());
-        legacy
-    }
     assert_eq!(record.body.context.as_ssz_bytes().len(), 292);
-    let legacy = priced_body(record.body.as_ssz_bytes(), 292);
+    let mut legacy = record.body.as_ssz_bytes();
+    assert_eq!(legacy[292..296], 304u32.to_le_bytes());
+    assert_eq!(legacy[296..304], record.body.da_gas_price.to_le_bytes());
+    legacy.drain(296..304);
+    legacy[292..296].copy_from_slice(&296u32.to_le_bytes());
     assert!(ResultBody::from_ssz_bytes(&legacy).is_err());
     assert_eq!(
         record.header.execution_hash,

@@ -127,8 +127,8 @@ func (a web3API) ClientVersion() string { return a.version }
 func (a *ethAPI) SendRawTransaction(raw hexutil.Bytes) (common.Hash, error) {
 	return a.pool.Submit(raw)
 }
-func (a *ethAPI) GetTransactionReceipt(hash common.Hash) (*FeeReceipt, error) {
-	return ReadReceipt(a.read().ExecutionHistory(), hash)
+func (a *ethAPI) GetTransactionReceipt(ctx context.Context, hash common.Hash) (*FeeReceipt, error) {
+	return ReadReceipt(ctx, a.read().ExecutionHistory(), hash)
 }
 func (a *metisAPI) EstimateTransactionFees(ctx context.Context, from common.Address, raw hexutil.Bytes) (*FeeEstimate, error) {
 	view, closeView, err := a.eth.openState(ctx)

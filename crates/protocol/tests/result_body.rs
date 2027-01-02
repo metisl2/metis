@@ -16,6 +16,7 @@ fn result_body_vectors() {
         let body = ResultBody::from_ssz_bytes(&wire).unwrap();
         let start = case["start"].as_u64().unwrap();
         assert_eq!(body.context.execution_time, start);
+        assert_eq!(body.da_gas_price, case["price"].as_u64().unwrap());
         assert_eq!(body.context.validator_key_id, [1; 32]);
         assert_eq!(body.context.network_instance_id, [5; 32]);
         assert_eq!(body.as_ssz_bytes(), wire);

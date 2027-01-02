@@ -1006,7 +1006,7 @@ func checkRotationRPC(t *testing.T, full, archive *service, head protocol.Head, 
 		t.Fatal(err)
 	}
 	defer func() { _ = os.RemoveAll(rpcDir) }()
-	full.metrics, err = telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	full.metrics, err = telemetry.New(t.Context(), telemetry.Config{}, "observer", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

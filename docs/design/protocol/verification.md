@@ -1183,7 +1183,7 @@ E→M The maximum valid single transaction can be executed by a normal EVM trans
 
 ##### V32 | Price, integer boundaries, and reasonable costs
 
-- The L1 anchor certified by the authenticated parent and the parent’s effective parameters determine one DAGasPrice before the Bid. The NORMAL that publishes an UPDATE uses its parent Anchor. The next height uses the published successor. Signed and unsigned replay derive both prices independently and reproduce the Vault credits and both state roots.
+- The L1 anchor certified by the authenticated parent and the parent’s effective parameters determine one DAGasPrice before the Bid. The NORMAL that publishes an UPDATE uses its parent Anchor. The next height uses the published successor. Signed and unsigned replay derive both prices independently and reproduce the Vault credits and both state roots. Reject a mismatched ResultBody price even with a valid recomputed BodyRoot, BlockID, signature and DA commitments. Check NO_REVEAL and INVALID_PAYLOAD before their CL-only returns.
 - Dual-cost weighting/fixing point exchange rate, rounding, overflow, and absolute upper/lower limits follow the specifications; no additional per-step limiting/smoothing is applied.
 - When L1 Finality is stalled, valid anchors are used; native parameters are only provided to the next H for use after being truly received and committed in NORMAL mode, with no block writing an official parent root
 - The denominator for cost statistics includes only charging units; a zero denominator does not affect pricing. Excessive tips, duplicate postings, or invalid proofs are not automatically passed on. There are no historical price adjustments, deficit claims, or misappropriation of others' earnings.
@@ -1197,7 +1197,7 @@ E→M The maximum valid single transaction can be executed by a normal EVM trans
 ##### V34 | Execution/DA Costs RPC Consistency
 
 - DA extension does not contaminate the semantics of standard RPC execution (see T04 for evidence of standard compatibility)
-- The usage of daGasUsed/daGasPrice/daFee/totalNetworkFee in eth_getTransactionReceipt follows the specification Quantity. It can be recalculated historically, matches the actual fees charged, and does not modify the Receipt Root.
+- Both receipt RPCs reproduce daGasUsed, daGasPrice, daFee and totalNetworkFee without changing receipt bytes or ReceiptRoot. With a missing, short or long index and no private history, authenticate the producing NORMAL across consecutive CL-only results. Check zero price, missing history, conflicting commitments and storage failures separately.
 - For the regular transaction execution fee and the DA received receipt, Metis non-trading operations do not create fake receipts; the bridge transaction results are indexed separately from the actual transaction receipt
 - Provide capabilities to query configured/estimated/operational Vault balances and withdrawals, without adding a separate method for detailed transaction-by-transaction fee breakdown.
 - Obsolete quotes are clearly identifiable. Do not use estimates or maxFeePerGas to mask the DA signature fee cap, nor consider wallet compatibility with official wallets as a requirement for acceptance.

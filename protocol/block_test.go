@@ -113,15 +113,12 @@ func TestResultHeaderVector(t *testing.T) {
 	}
 }
 
-func TestResultBodyOmitsDAPrice(t *testing.T) {
-	body := protocol.ValidatorBuild{}.Body()
+func TestResultBodyDAGasPrice(t *testing.T) {
+	const price = 0xfedcba9876543210
+	body := protocol.ValidatorBuild{}.Body(price)
 	wire, err := body.MarshalSSZ()
-	if err != nil || len(wire) != 329 {
-		t.Fatalf("validator body size %d: %v", len(wire), err)
-	}
-	legacy := binary.LittleEndian.AppendUint64(wire, 224)
-	if err := body.UnmarshalSSZ(legacy); err == nil {
-		t.Fatal("accepted the legacy priced body")
+	if err != nil || len(wire) != 337 || binary.LittleEndian.Uint32(wire[292:]) != 304 || binary.LittleEndian.Uint64(wire[296:]) != price || wire[304] != 1 {
+		t.Fatalf("validator body %x: %v", wire, err)
 	}
 }
 

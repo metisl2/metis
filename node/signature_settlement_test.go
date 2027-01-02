@@ -233,23 +233,13 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		if err := receiver.PublishSettlement(view); err != nil {
 			t.Fatal(err)
 		}
-		receiver.afterSync = func(stage string) {
-			if stage == "signature-height" {
-				panic(stage)
-			}
-		}
-		func() {
-			defer func() {
-				if r := recover(); r != "signature-height" {
-					t.Fatalf("expected an interruption after the first Batch, got %v", r)
-				}
-			}()
-			if err := receiver.InstallFinalizedRange(ctx, settled, load); err != nil {
-				t.Fatal(err)
-			}
-		}()
-		if receiver.Head().H != 0 || receiver.History().Head().H != 0 {
-			t.Fatal("published an interior Batch endpoint")
+		interruptAfterRangeStep(t, receiver, func() error {
+			return receiver.InstallFinalizedRange(ctx, settled, load)
+		})
+		fees := captureFeeHistory(t, n, n.GetHeaderByNumber(1))
+		fees.assertIndexes(t, receiver.cl)
+		if err := storage.PutDAPrice(receiver.cl, fees.hash, 0); err != nil {
+			t.Fatal(err)
 		}
 		if err := receiver.Close(); err != nil {
 			t.Fatal(err)
@@ -258,6 +248,8 @@ func TestFinalizedSettlementOfSeveralBatches(t *testing.T) {
 		if err != nil || receiver.Head() != head {
 			t.Fatal("restart failed to finish the entire settlement", err)
 		}
+		fees.assertBlock(t, receiver)
+		fees.assertTxLookup(t, receiver, true)
 		for h := uint64(1); h <= head.H; h++ {
 			_, ref, err := receiver.History().EvidenceCoverage(h)
 			if err != nil || ref != (protocol.HistoryEvidenceRange{Start: 1, End: head.H, ID: id}) {

@@ -124,7 +124,59 @@ func (n Records) BlockIDAt(height uint64) (common.Hash, error) {
 		return n.image.Commitments.GenesisBlockID, nil
 	}
 	id, err := storage.ReadRequired(n.cl, storage.CommitKey(height))
-	return common.BytesToHash(id), err
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if len(id) != common.HashLength {
+		return common.Hash{}, errors.New("invalid installed BlockID length")
+	}
+	return common.Hash(id), nil
+}
+
+// NormalDAPrice opens the result that produced this canonical EL header.
+// Later CL-only heights inherit the hash but never its slot number as their H.
+// The installed commit is independent of the replay row, even without signatures.
+func (n Records) NormalDAPrice(h *types.Header) (uint64, error) {
+	if h.SlotNumber == nil || *h.SlotNumber <= n.HistoryBaseHeight() || *h.SlotNumber > n.head.H ||
+		h.Number == nil || !h.Number.IsUint64() || h.Number.Sign() == 0 || h.Number.Uint64() > n.head.E {
+		return 0, storage.ErrDAPriceUnavailable
+	}
+	height := *h.SlotNumber
+	r, err := n.InstalledReplay(height)
+	if errors.Is(err, storage.ErrMissingRow) {
+		return 0, storage.ErrDAPriceUnavailable
+	}
+	if err != nil {
+		return 0, err
+	}
+	parent, header := r.BuildContext().Parent, r.Header
+	if r.CheckIdentity(height) != nil || header.NetworkInstanceID != n.image.NetworkInstanceID() || header.Kind != uint8(protocol.Normal) ||
+		header.ExecutionHash != h.Hash() || header.ExecutionTime != h.Time ||
+		parent.E != h.Number.Uint64()-1 || parent.ExecutionHash != h.ParentHash {
+		return 0, errors.New("installed NORMAL differs from execution header")
+	}
+	root, err := r.BodyRoot()
+	if err != nil {
+		return 0, err
+	}
+	if root != header.BodyRoot {
+		return 0, errors.New("installed NORMAL body root mismatch")
+	}
+	id, err := n.BlockIDAt(height)
+	if errors.Is(err, storage.ErrMissingRow) {
+		return 0, storage.ErrDAPriceUnavailable
+	}
+	if err != nil {
+		return 0, err
+	}
+	headerRoot, err := protocol.HashTreeRoot(&header)
+	if err != nil {
+		return 0, err
+	}
+	if common.Hash(protocol.DeriveBlockID(protocol.HeaderRoot(headerRoot))) != id {
+		return 0, errors.New("installed NORMAL BlockID mismatch")
+	}
+	return r.DAGasPrice, nil
 }
 
 // HeadAt reads a fixed published common head alongside its archived record.

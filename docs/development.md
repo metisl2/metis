@@ -330,9 +330,13 @@ Rebuild the checkpoint ID and the protocol and history version combinations with
 
 ### DA packing and settlement fixtures
 
-Codec 1 projects the installed signed record to [compact bytes](design/da-settlement/publication.md#34-compactrecord-da-codec-1) within each Segment. Compare the recovered canonical SSZ to the signed source before comparing identities. Preserve the native history, signature vectors, fee inputs and protocol commitments for fixed endpoints. Use a separate checkout and output directory for candidates. Review the seven production JSON files for changes outside `Batch`, check `reentry.blob.gz` against that same source, and inspect the output paths in [refresh-da.sh](../tools/genesis/refresh-da.sh) before running it. Regenerate derived physical identities only after verifying the input history. Keep the live `accepted-range.json` independent of the local `current-range.json`.
+For a ResultBody change, regenerate the signed and unsigned history together. With the same V1 Genesis authority, run `node tools/genesis/refresh-history.js --offline` to regenerate the [two-Batch pricing history](plans/m5.md#authenticated-price-replay) from its source archive along with the schedule and predeploy fixtures. Refresh the live and deterministic fixtures separately. A price changes BodyRoot, the signed BlockID, successor links and all dependent commitments. The candidate budget, Open, original transaction envelopes and receipt format retain their definitions.
 
-Start with `make contracts-build` and `mkdir -p build`. Generate the reference bytes with `node spec/testvectors/scripts/compact.mjs > build/compact.json`. The generator uses native SSZ offsets, typed tree roots and the signed schedule history. It checks all 15 prefix lengths, 768 and 942 bytes for the two NONE layouts and the three scheduled streams. Check `da/compact.json` before updating `segment/`, `pair/`, `proven-stream.json`, the current and backlog ranges and `scheduled.json`. In `proven-stream.json`, `encodedBytes`, `compactExpandedBytes` and `expandedBytes` are L, Q and R respectively.
+Start a fresh development deployment with matching binaries, DA codecs, proof programs and fixtures. Replay deployed history at its approved activation boundaries. If versions disagree, stop signing and publishing. Preserve signed records, published Batches and the last trusted CommonHead. Restore a matched baseline only in an isolated run without irreversible effects. Reconcile existing on-chain effects against the applicable history before resuming.
+
+Codec 1 projects the installed signed record to [compact bytes](design/da-settlement/publication.md#34-compactrecord-da-codec-1) within each Segment. Compare the recovered canonical SSZ to the signed source before comparing identities. For a codec-only change, preserve the native history, signature vectors, fee inputs and protocol commitments for fixed endpoints. Use a separate checkout and output directory for candidates. Review the seven production JSON files for changes outside `Batch`, check `reentry.blob.gz` against that same source, and inspect the output paths in [refresh-da.sh](../tools/genesis/refresh-da.sh) before running it. Regenerate derived physical identities only after verifying the input history. Keep the live `accepted-range.json` independent of the local `current-range.json`.
+
+Start with `make contracts-build` and `mkdir -p build`. Generate the reference bytes with `node spec/testvectors/scripts/compact.mjs > build/compact.json`. The generator uses native SSZ offsets, typed tree roots and the signed schedule history. It checks all 15 prefix lengths, 784 and 958 bytes for the two NONE layouts and the three scheduled streams. Check `da/compact.json` before updating `segment/`, `pair/`, `proven-stream.json`, the current and backlog ranges and `scheduled.json`. In `proven-stream.json`, `encodedBytes`, `compactExpandedBytes` and `expandedBytes` are L, Q and R respectively.
 
 #### Conditional Anchor fixtures
 
@@ -484,16 +488,18 @@ To refresh after a reviewed archive change, set `METIS_REPLAY_PROOF_INPUTS` to a
 
 Use Python 3.10 or later with assertions enabled, `/usr/bin/time`, identical toolchains and each checkout’s locked dependencies. The [driver](../tools/da/benchcodec/run.py) builds Go tests through an overlay and removes the temporary Rust test after compilation. To check the current adapters without measuring, run `python3 tools/da/benchcodec/run.py --check go` and `python3 tools/da/benchcodec/run.py --check rust`. Use clean trees, a fresh output directory and the same baseline signed histories for both implementations. Reserve both trees for the measurement. Run one implementation at a time and keep unrelated work off the measurement host for timing comparisons.
 
-Run the driver from this checkout. It was added after the two measured revisions. To reproduce the historical comparison, leave both commits below pinned. To measure the latest implementation, change only `candidate_rev` to `working-tree` below. Use a fresh run directory and record any local changes. Keep each result with its own pair of revisions.
+Run the driver from this checkout and select one comparison. Record the two revisions and any local changes with each result.
 
-The historical candidate predates a rebase. A fresh clone may lack that object. The commands fetch missing commits by full ID from `origin`. If the remote no longer serves a commit, set `codec_remote` to a mirror retaining the original objects. Stop the historical comparison if either revision is unavailable.
+- `historical` reproduces the [original SSZ versus CompactRecord measurements](plans/m5.md#compact-record-measurements). Keep both historical revisions pinned. Their signed ResultBody has a 296-byte fixed section.
+- `working-tree` compares the current tree with the first CompactRecord revision that includes DAGasPrice. Both builds must use the same signed inputs and a 304-byte ResultBody fixed section. Before compiling, the driver compares the signed records each checkout reads from its own consensus and pair archives. If they differ, select a baseline with the same histories as the candidate. The driver uses each checkout’s own Cargo target directory.
+
+The historical candidate predates a rebase. The working-tree baseline is an intermediate commit. If the series is squashed, retain that commit in a mirror before deleting the branch. A fresh clone may lack either object. The commands fetch missing commits by full ID from `origin`. If the remote no longer serves a commit, set `codec_remote` to a mirror retaining the original objects. Stop the historical comparison if either revision is unavailable.
 
 ```sh
 set -eu
 mkdir -p build
 pair=$(mktemp -d "$PWD/build/codec.XXXXXXXX")
-baseline_rev=65d4c4a6271bba454c93b4739f009c6b7a4b5548
-candidate_rev=89c5c4af0b657c54fbd0ebf39fb397b3be793b66
+comparison=historical  # or working-tree
 codec_remote=$(git remote get-url origin)
 checkout_codec_revision() {
   git clone --local --no-hardlinks --no-checkout . "$1"
@@ -503,21 +509,28 @@ checkout_codec_revision() {
   git -C "$1" checkout --detach "$2"
 }
 baseline="$pair/codec-old"
-checkout_codec_revision "$baseline" "$baseline_rev"
-if [ "$candidate_rev" = working-tree ]; then
-  candidate=$PWD
-  git status --short
-else
-  candidate="$pair/codec-historical"
-  checkout_codec_revision "$candidate" "$candidate_rev"
-fi
+case "$comparison" in
+  historical)
+    checkout_codec_revision "$baseline" 65d4c4a6271bba454c93b4739f009c6b7a4b5548
+    candidate="$pair/codec-historical"
+    checkout_codec_revision "$candidate" 89c5c4af0b657c54fbd0ebf39fb397b3be793b66
+    report_flag=
+    ;;
+  working-tree)
+    checkout_codec_revision "$baseline" a979ec92a669ffaf1a4df836e6098502e27b6b25
+    candidate=$PWD
+    git status --short
+    report_flag=--compact-baseline
+    ;;
+  *) exit 1 ;;
+esac
 for tree in "$baseline" "$candidate"; do
   git -C "$tree" rev-parse HEAD
   make -C "$tree" bootstrap-contracts contracts-build
 done
 python3 tools/da/benchcodec/run.py "$baseline" "$candidate" "$pair/run"
-python3 tools/da/benchcodec/report.py "$pair/run" > "$pair/codec.csv"
-python3 tools/da/benchcodec/check_report.py "$pair/run"
+python3 tools/da/benchcodec/report.py "$pair/run" $report_flag > "$pair/codec.csv"
+python3 tools/da/benchcodec/check_report.py "$pair/run" $report_flag
 for tree in "$baseline" "$candidate"; do
   (
     cd "$tree"
@@ -527,7 +540,9 @@ for tree in "$baseline" "$candidate"; do
 done
 ```
 
-Read [the measurements](plans/m5.md#compact-record-measurements) and [per-Batch CSV](plans/m5-codec.csv) alongside the fresh output. The driver runs Go, Rust release and separate instrumented tests in baseline and candidate order. Each `*.semantic` includes signed bytes, canonical SSZ, RecordHash, BlockID, statements and ordered roots. For each range the opposite Go binary exports `*.signed` and computes `*.source` with fresh initial commitments for that range. The Rust `check_source_folds` test decodes the signed inputs, compares canonical SSZ and checks all three intermediate values at every height outside the timed loops. The report checks every Replay, Auth and BlockID step against `*.fold` and compares dictionaries for common layouts. The negative checks change intermediate steps while keeping the terminal Manifest intact. They must fail at H1 even for a changed NONE partition. Check `heights.csv` for delivered, wire and canonical lengths per height.
+The historical report checks the size reduction from SSZ to CompactRecord. Compare its structural columns with the [historical per-Batch CSV](plans/m5-codec.csv). With `--compact-baseline`, both builds must produce compact records and agree on the uncompressed length Q for identical fixed partitions. Compare encoded lengths and timings in the new `codec.csv`. Identical implementations can produce equal lengths.
+
+The driver runs Go, Rust release and separate instrumented tests in baseline and candidate order. Each `*.semantic` includes signed bytes, canonical SSZ, RecordHash, BlockID, statements and ordered roots. For each range the opposite Go binary exports `*.signed` and computes `*.source` with fresh initial commitments for that range. The Rust `check_source_folds` test decodes the signed inputs, compares canonical SSZ and checks all three intermediate values at every height outside the timed loops. The report checks every Replay, Auth and BlockID step against `*.fold` and compares dictionaries for common layouts. The negative checks change intermediate steps while keeping the terminal Manifest intact. They must fail at H1 even for a changed NONE partition. Check `heights.csv` for delivered, wire and canonical lengths per height.
 
 In the CSV, `segments` lists `count:codec:q:e` in order. `tx` counts six-position sends rounded up per Batch. `groups` counts occupied 127-byte groups and `tail` sums unused payload bytes. Times are in nanoseconds. Go `bytes` and `allocs` include archive reads for the Builder. `heapInUse` samples the heap after construction and reads. Check `go.log` and `rust.log` for peak process resident memory. Inspect `calls.out` against the corresponding checkout’s source lines. Both `idle.out` and `retries.out` require five appends and one seal. The first reads the durable H4 cursor ten times in one H5 load. The second drives the Builder's HTTP retry loop. The local server receives one request per height through H4, returns ten consecutive HTTP 503 responses for H5 and succeeds on request eleven. Each test compares the entire Blob to uninterrupted collection.
 

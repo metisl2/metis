@@ -13,6 +13,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/metisl2/metis/internal/jsonfile"
+	"github.com/metisl2/metis/internal/telemetry"
 	"github.com/metisl2/metis/l1source"
 	"github.com/metisl2/metis/l1source/checkpoint"
 	metisnode "github.com/metisl2/metis/node"
@@ -143,7 +144,9 @@ func (s *service) recoverArchiveRange(ctx context.Context, archive peer.ID, trus
 	} else if err := s.image.Install(store); err != nil {
 		return empty, err
 	}
-	n, err := metisnode.OpenNodeContext(ctx, store, s.image)
+	// Archive requests are live network operations. Only the temporary
+	// node and its local installations must be isolated from live telemetry.
+	n, err := metisnode.OpenNodeContext(telemetry.WithoutNode(ctx), store, s.image)
 	if err != nil {
 		return empty, err
 	}
@@ -166,7 +169,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 		return archiveFetchError(ctx, archive, err)
 	}
 	if len(bundle.Record) > 0 {
-		signed, err := n.ReplayBundle(ctx, bundle, nil, nil)
+		signed, err := n.ReplayBundle(telemetry.WithoutNode(ctx), bundle, nil, nil)
 		if err != nil {
 			return fmt.Errorf("replay height %d: %w", h, err)
 		}
@@ -199,7 +202,7 @@ func (s *service) restoreArchiveHeight(ctx context.Context, archive peer.ID, n *
 			}
 		}
 	}
-	if err := n.ApplyAcceptedReplay(ctx, r); err != nil {
+	if err := n.ApplyAcceptedReplay(telemetry.WithoutNode(ctx), r); err != nil {
 		return err
 	}
 	if n.Head() != next.Head {

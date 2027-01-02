@@ -43,7 +43,7 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		r.ResultBody, err = production.Body()
+		r.ResultBody, err = production.Body(r.DAGasPrice)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -100,7 +100,7 @@ func TestOverlappingSignatureConflict(t *testing.T) {
 			unrelated := r
 			edited, _ := unrelated.Auction()
 			edited.Open.ValidatorKeyID[0] ^= 1
-			body, editErr := edited.Body()
+			body, editErr := edited.Body(r.DAGasPrice)
 			if editErr != nil {
 				t.Fatal(editErr)
 			}

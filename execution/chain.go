@@ -21,6 +21,7 @@ import (
 type PublishedHeaders interface {
 	consensus.ChainHeaderReader
 	ExecutionHeight() uint64
+	RecoverDAPrice(context.Context, *types.Header) (uint64, error)
 	SettlementView() (protocol.SettlementView, error)
 	ExecutionAnchors() (protocol.ExecutionAnchors, error)
 }

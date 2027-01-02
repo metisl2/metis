@@ -74,7 +74,7 @@ func TestInstalledScheduleExtension(t *testing.T) {
 			t.Fatalf("expected V%d execution: %v", want, err)
 		}
 		if want == 2 {
-			receipt, err := n.ExecutionChain().TransactionReceipt(crypto.Keccak256Hash(transfer[0]))
+			receipt, err := n.ExecutionChain().TransactionReceipt(t.Context(), crypto.Keccak256Hash(transfer[0]))
 			if err != nil || receipt == nil || receipt.DAGasUsed != 129 || receipt.DAGasPrice == 0 || receipt.DAFee.Uint64() != 129*receipt.DAGasPrice {
 				t.Fatalf("activation transfer: %+v %v", receipt, err)
 			}
@@ -545,7 +545,7 @@ func TestScheduledExecutionIntervals(t *testing.T) {
 	vault := f.n.frozen.OperationsVault
 	before := f.el().GetBalance(vault).Uint64()
 	f.normal(tx)
-	receipt, err := f.n.ExecutionChain().TransactionReceipt(crypto.Keccak256Hash(tx))
+	receipt, err := f.n.ExecutionChain().TransactionReceipt(t.Context(), crypto.Keccak256Hash(tx))
 	paid := f.el().GetBalance(vault).Uint64() - before
 	if err != nil || receipt == nil || receipt.DAGasUsed != 129 || receipt.DAGasPrice != price || receipt.DAFee.Uint64() != paid || paid != 129*price {
 		t.Fatalf("prebuild DA payment %d, receipt %+v: %v", paid, receipt, err)

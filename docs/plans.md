@@ -38,7 +38,7 @@ The [CLI responsibilities work package](plans/cli.md) tracks the four production
 
 Execution resource governance spans [Execution parameters at Genesis](plans/m1.md#execution-parameters-at-genesis), [Gas growth and candidate reconstruction](plans/m2.md#gas-growth-and-candidate-reconstruction), [Execution governance and bid accounting](plans/m3.md#execution-governance-and-bid-accounting), [Execution queries and bid delivery](plans/m4.md#execution-queries-and-bid-delivery), [Execution policy replay](plans/m5.md#execution-policy-replay).
 
-Historical DA fee evidence follows [joint publication and WAL recovery](plans/m2.md#consensus-conversion-and-node-installation), [receipt errors](plans/m4.md#historical-fees-for-wallets), [lookup and Witness retention](plans/m4.md#automatic-historical-maintenance-and-path-mpt), [snapshot replay](plans/m5.md#dual-root-snapshot-and-post-anchor-replay), [state rotation](plans/m5.md#live-dual-root-state-reclamation), and [signature retention](plans/m5.md#signature-retention-and-signer-retirement).
+Historical DA fee evidence follows [result encoding](plans/m1.md#m12-resultbody-and-live-delivery-authorization-ssz), [parent-state pricing and DA replay](plans/m5.md#authenticated-price-replay), [joint publication and WAL recovery](plans/m2.md#consensus-conversion-and-node-installation), [receipt recovery and errors](plans/m4.md#historical-fees-for-wallets), [lookup and Witness retention](plans/m4.md#automatic-historical-maintenance-and-path-mpt), [snapshot replay](plans/m5.md#dual-root-snapshot-and-post-anchor-replay), [state rotation](plans/m5.md#live-dual-root-state-reclamation), and [signature retention](plans/m5.md#signature-retention-and-signer-retirement).
 
 ### Protocol version acceptance
 

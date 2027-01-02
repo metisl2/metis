@@ -81,9 +81,18 @@ func TestPublishedReceiptInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, err := store.Receipt(tx.Hash(), 1)
+			var price uint64
+			if tc.hasReceipts {
+				if err != nil || got == nil {
+					t.Fatal("missing raw receipt", err)
+				}
+				price, err = store.BlockDAPrice(block.Hash())
+			} else if got != nil {
+				t.Fatal("returned missing receipt")
+			}
 			if tc.want == "" {
-				if err != nil || got == nil || got.DAGasPrice != 0 {
-					t.Fatalf("valid zero price: %+v, %v", got, err)
+				if err != nil || price != 0 {
+					t.Fatalf("valid zero price: %d, %v", price, err)
 				}
 				return
 			}
@@ -91,7 +100,7 @@ func TestPublishedReceiptInputs(t *testing.T) {
 				error
 				ErrorCode() int
 			}](err)
-			if got != nil || !errors.Is(err, tc.want) || err.Error() != tc.message || !ok || code.ErrorCode() != -32001 {
+			if !errors.Is(err, tc.want) || err.Error() != tc.message || !ok || code.ErrorCode() != -32001 {
 				t.Fatalf("receipt unavailable: %+v, %v", got, err)
 			}
 		})
@@ -99,8 +108,12 @@ func TestPublishedReceiptInputs(t *testing.T) {
 	if err := cl.Put(key, []byte{0, 0, 0, 0, 0, 0, 0, 7}); err != nil {
 		t.Fatal(err)
 	}
+	price, err := store.BlockDAPrice(block.Hash())
+	if err != nil || price != 7 {
+		t.Fatal("big endian price", price, err)
+	}
 	got, err := store.Receipt(tx.Hash(), 1)
-	if err != nil || got == nil || got.TxIndex != 1 || got.FirstLogIndex != 2 || got.Tx.Hash() != tx.Hash() || got.Header.Hash() != block.Hash() || got.DAGasPrice != 7 || got.GasUsed != params.TxGas {
+	if err != nil || got == nil || got.TxIndex != 1 || got.FirstLogIndex != 2 || got.Tx.Hash() != tx.Hash() || got.Header.Hash() != block.Hash() || got.GasUsed != params.TxGas {
 		t.Fatalf("published receipt inputs: %+v, %v", got, err)
 	}
 	raw := got.Receipt

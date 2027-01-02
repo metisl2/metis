@@ -20,35 +20,16 @@ import (
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	collector "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
-	"google.golang.org/protobuf/proto"
 
+	"github.com/metisl2/metis/internal/testtrace"
 	"github.com/metisl2/metis/storage"
 )
 
 func TestExportAndLogCorrelation(t *testing.T) {
-	received := make(chan *collector.ExportTraceServiceRequest, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/traces" {
-			t.Errorf("path %s", r.URL.Path)
-		}
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		var req collector.ExportTraceServiceRequest
-		if err = proto.Unmarshal(data, &req); err != nil {
-			t.Error(err)
-			return
-		}
-		received <- &req
-		w.Header().Set("Content-Type", "application/x-protobuf")
-	}))
-	defer server.Close()
+	endpoint, collected := testtrace.Collect(t)
 	var output bytes.Buffer
-	n, err := New(t.Context(), Config{Format: "json", Endpoint: server.URL, SampleRatio: 1}, "full", &output)
+	n, err := New(t.Context(), Config{Format: "json", Endpoint: endpoint, SampleRatio: 1}, "observer", &output)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,20 +40,7 @@ func TestExportAndLogCorrelation(t *testing.T) {
 	finish("error")
 	end("error")
 	n.Close()
-	var req *collector.ExportTraceServiceRequest
-	select {
-	case req = <-received:
-	default:
-		t.Fatal("shutdown did not flush the sampled trace")
-	}
-	spans := map[string]*tracepb.Span{}
-	for _, r := range req.ResourceSpans {
-		for _, scope := range r.ScopeSpans {
-			for _, s := range scope.Spans {
-				spans[s.Name] = s
-			}
-		}
-	}
+	spans := collected()
 	root, stage := spans["node.sync"], spans["sync.replay_verify"]
 	if len(spans) != 2 || root == nil || stage == nil || !bytes.Equal(root.TraceId, stage.TraceId) || !bytes.Equal(root.SpanId, stage.ParentSpanId) || stage.Status.GetCode() != tracepb.Status_STATUS_CODE_ERROR {
 		t.Fatalf("unexpected spans %v", spans)
@@ -84,8 +52,36 @@ func TestExportAndLogCorrelation(t *testing.T) {
 		Height  int
 		Msg     string
 	}
-	if err = json.Unmarshal(output.Bytes(), &line); err != nil || line.TraceID != hex.EncodeToString(stage.TraceId) || line.SpanID != hex.EncodeToString(stage.SpanId) || line.Role != "full" || line.Height != 7 || line.Msg != "replay rejected" {
+	if err = json.Unmarshal(output.Bytes(), &line); err != nil || line.TraceID != hex.EncodeToString(stage.TraceId) || line.SpanID != hex.EncodeToString(stage.SpanId) || line.Role != "observer" || line.Height != 7 || line.Msg != "replay rejected" {
 		t.Fatalf("log %s (%v)", output.String(), err)
+	}
+}
+
+func TestWithoutNode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	records := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(records))
+	n := new(Node)
+	live, span := provider.Tracer("test").Start(n.Context(ctx), "maintenance.state_prune")
+	Height(live, 8)
+	replay := WithoutNode(live)
+	Height(replay, 1)
+	span.End()
+	if From(replay) != nil || From(live) != n {
+		t.Fatal("replay must be isolated without detaching the live node")
+	}
+	attrs := records.Ended()[0].Attributes()
+	if len(attrs) != 1 || attrs[0].Key != "metis.height" || attrs[0].Value.AsString() != "8" {
+		t.Fatalf("replay changed maintenance attributes: %v", attrs)
+	}
+	want, _ := ctx.Deadline()
+	if deadline, ok := replay.Deadline(); !ok || !deadline.Equal(want) {
+		t.Fatal("replay lost the maintenance deadline")
+	}
+	cancel()
+	if replay.Err() != context.Canceled {
+		t.Fatal("replay lost maintenance cancellation")
 	}
 }
 
@@ -96,7 +92,7 @@ func (testRPC) Ping() string                      { return "pong" }
 func (testRPC) Observed(ctx context.Context) bool { return From(ctx) != nil }
 
 func TestStreamRPCContext(t *testing.T) {
-	n, err := New(t.Context(), Config{}, "archive", io.Discard)
+	n, err := New(t.Context(), Config{}, "observer", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +121,7 @@ func TestBatchMetricsWithoutSampling(t *testing.T) {
 	}
 	for _, cfg := range []Config{{}, {Endpoint: "http://127.0.0.1:1", SampleRatio: 0}} {
 		var logs bytes.Buffer
-		n, err := New(t.Context(), cfg, "archive", &logs)
+		n, err := New(t.Context(), cfg, "observer", &logs)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -164,7 +160,7 @@ func TestExporterUnavailable(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	n, err := New(t.Context(), Config{Format: "json", Endpoint: server.URL + "/private-path", SampleRatio: 1}, "full", logs)
+	n, err := New(t.Context(), Config{Format: "json", Endpoint: server.URL + "/private-path", SampleRatio: 1}, "observer", logs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +192,7 @@ func TestExporterUnavailable(t *testing.T) {
 }
 func TestConfigErrors(t *testing.T) {
 	for _, cfg := range []Config{{Level: "verbose"}, {Format: "xml"}, {SampleRatio: math.NaN()}, {SampleRatio: 1.1}, {Endpoint: "file:///tmp/private"}} {
-		if _, err := New(context.Background(), cfg, "full", io.Discard); err == nil {
+		if _, err := New(context.Background(), cfg, "observer", io.Discard); err == nil {
 			t.Fatalf("accepted %+v", cfg)
 		}
 	}
@@ -209,7 +205,7 @@ func TestSampledRPCBoundary(t *testing.T) {
 	if err := server.RegisterName("metis", testRPC{}); err != nil {
 		t.Fatal(err)
 	}
-	n, err := New(t.Context(), Config{}, "full", io.Discard)
+	n, err := New(t.Context(), Config{}, "observer", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

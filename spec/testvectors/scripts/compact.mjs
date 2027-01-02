@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { emit, keccak, pair, uintLE } from "./reference.mjs";
+import { emit, keccak, pair, replayRecord, uintLE } from "./reference.mjs";
 
 const raw = (s) => Buffer.from(s.slice(2), "hex");
 const hex = (b) => "0x" + b.toString("hex");
@@ -17,7 +17,7 @@ function domain(label) {
   d.write(label);
   return d;
 }
-function tree(fields) {
+export function tree(fields) {
   let row = Array.from({ length: 2 ** Math.ceil(Math.log2(fields.length)) }, (_, i) => {
     const chunk = field(0);
     fields[i]?.copy(chunk);
@@ -30,22 +30,22 @@ function tree(fields) {
 }
 export function compact(record, previous) {
   const part = (a, b) => record.subarray(a, b);
-  const tag = record[32] | (record[489] << 2);
+  const tag = record[32] | (record[497] << 2);
   const offset = record.readUInt32LE(189);
   assert.equal(record.readUInt32LE(185), 193);
-  assert.equal(record.readUInt32LE(485), 296);
-  assert.equal(offset, tag === 5 ? 522 : record[798] === 3 ? 806 : 804);
+  assert.equal(record.readUInt32LE(485), 304);
+  assert.equal(offset, tag === 5 ? 530 : record[806] === 3 ? 814 : 812);
   const fields = [Buffer.of(tag)];
   if (!previous)
     fields.push(part(0, 32), part(33, 41), part(57, 89), part(269, 285), part(317, 381));
   if (!previous || previous[32] === 1) fields.push(part(381, 413));
-  fields.push(part(193, 225), part(421, 437), part(445, 485), part(89, 121));
+  fields.push(part(193, 225), part(421, 437), part(445, 485), part(489, 497), part(89, 121));
   if (tag === 5) fields.push(part(121, 153), part(41, 49));
   else {
-    fields.push(part(490, 498), part(586, 602), part(522, 554), part(634, 666));
-    if (tag === 2) fields.push(part(670, 710));
-    fields.push(part(774, 782), part(790, 798), part(41, 49));
-    if (tag === 3) fields.push(part(798, 799), part(804, offset));
+    fields.push(part(498, 506), part(594, 610), part(530, 562), part(642, 674));
+    if (tag === 2) fields.push(part(678, 718));
+    fields.push(part(782, 790), part(798, 806), part(41, 49));
+    if (tag === 3) fields.push(part(806, 807), part(812, offset));
   }
   return Buffer.concat([...fields, record.subarray(offset)]);
 }
@@ -174,7 +174,8 @@ export function unsignedRows(branches, { firstHeight = 1, plans, large, opening 
         ...locator,
       ]);
     }
-    const body = Buffer.concat([...ctx, le(296), production]);
+    const price = u(h === 1 ? 0 : h === 2 ? 0xffffffffffffffffn : 0x0102030405060708n);
+    const body = Buffer.concat([...ctx, le(304), price, production]);
     const header = [
       network,
       Buffer.of(kind),
@@ -184,7 +185,7 @@ export function unsignedRows(branches, { firstHeight = 1, plans, large, opening 
       parent[3],
       field(h + 10),
       kind === 1 ? execution : parent[5],
-      pair(ctxRoot, root),
+      tree([ctxRoot, root, price]),
     ];
     const block = hash(tree(header), domain("METIS_BLOCK_ID"));
     const record = Buffer.concat([...header, le(193), le(193 + body.length), body, input]);
@@ -216,7 +217,7 @@ function matrix(large = false) {
   );
   assert.deepEqual(
     lengths,
-    new Set([417, 265, 233, 457, 305, 273, 418, 266, 234, 420, 268, 236, 345, 193, 161]),
+    new Set([425, 273, 241, 465, 313, 281, 426, 274, 242, 428, 276, 244, 353, 201, 169]),
   );
   return chain.map(({ record, first, next, block, tail }) => ({
     ssz: hex(record),
@@ -285,15 +286,69 @@ function frames(plain) {
   };
 }
 
+// These signed Auction fixtures have one winning Bid and one Result per
+// height, without KeyReveal statements. Project their canonical SSZ once,
+// independently of the compact carrier, Anchor preimages and Segment cuts.
+const be = (n, width) => uintLE(n, width).reverse();
+const tagHash = (name) => hash(Buffer.from(name));
+
+export function projectAuction(record, height) {
+  assert.equal(record.readBigUInt64LE(33), BigInt(height));
+  assert.equal(record[497], 0);
+  const part = (a, b) => record.subarray(a, b);
+  const fields = (...offsets) => offsets.slice(1).map((end, j) => part(offsets[j], end));
+  const network = part(0, 32);
+  const parent = part(57, 89);
+  const header = tree(fields(0, 32, 33, 41, 49, 57, 89, 121, 153, 185));
+  const block = hash(header, domain("METIS_BLOCK_ID"));
+  const bid = tree(fields(530, 562, 594, 602, 610, 642, 674));
+  const base = [network, u(height), parent, part(317, 349), part(498, 506)];
+  const winner = tree([
+    ...base,
+    Buffer.of(2),
+    part(594, 602),
+    part(530, 562),
+    hash(domain("METIS_BID_ID"), bid),
+    hash(bid, domain("METIS_BID_SIGN")),
+  ]);
+  const result = tree([
+    ...base,
+    Buffer.of(4),
+    u(0),
+    part(193, 225),
+    block,
+    hash(header, domain("METIS_BLOCK_SIGN")),
+  ]);
+  const recordHash = hash(
+    tagHash("METIS_REPLAY_RECORD_V1"),
+    be(height, 8),
+    be(record.length, 4),
+    record,
+  );
+  return { height, network, parent, recordHash, block, auth: [winner, result] };
+}
+
+export function commitments(records) {
+  const { network, height, parent } = records[0];
+  const bounds = [be(height, 8), be(records.at(-1).height, 8), parent];
+  let auth = hash(tagHash("METIS_AUTH_LIST"), network, be(1, 4), ...bounds);
+  let replay = hash(tagHash("METIS_REPLAY_INIT_V1"), network, ...bounds);
+  for (const row of records) {
+    auth = hash(auth, be(row.height, 8), Buffer.of(row.auth.length), ...row.auth);
+    replay = hash(tagHash("METIS_REPLAY_STEP_V1"), replay, row.recordHash);
+  }
+  return { replayCommitment: hex(replay), authListCommitment: hex(auth) };
+}
+
 if (import.meta.main) {
   const archive = new URL("../consensus-history.tar.gz", import.meta.url);
   const records = [1, 2].map((h) => {
     const r = execFileSync("tar", ["-xOzf", fileURLToPath(archive), `${h}.ssz`]);
-    return r.subarray(16, r.readUInt32LE(4));
+    return replayRecord(r);
   });
   const same = stream([none(records)]);
   const split = stream(records.map((r) => none([r])));
-  assert.deepEqual([same.length, split.length], [768, 942]);
+  assert.deepEqual([same.length, split.length], [784, 958]);
   const { Rows, Batches, Prefixes, Upgrades } = JSON.parse(
     gunzipSync(
       readFileSync(new URL("../execution-parameters/scheduled-backlog.json.gz", import.meta.url)),
@@ -311,12 +366,13 @@ if (import.meta.main) {
   });
   assert.deepEqual(
     scheduled.flatMap((x) => x.lengths),
-    [3197, 457, 457, 628, 273],
+    [3205, 465, 465, 636, 281],
   );
   const rows = matrix();
-  const noRevealStart = raw(rows[2].first).readBigUInt64LE(441);
+  const noRevealStart = raw(rows[2].first).readBigUInt64LE(449);
   const maxTime = (1n << 64n) - 1n;
   emit({
+    ...commitments(records.map((r, i) => projectAuction(r, i + 1))),
     same: hex(same),
     split: hex(split),
     ssz: records.map(hex),
@@ -351,24 +407,24 @@ if (import.meta.main) {
       // Advance only Parent.Time past Open, leaving execution and selection valid.
       [0, 81, hex(u(256)), "open"],
       [0, 225, hex(u(257)), "execution"],
-      [0, 305, hex(u(0)), "attempt"],
-      [0, 393, hex(u(256)), "early-selection"],
+      [0, 313, hex(u(0)), "attempt"],
+      [0, 401, hex(u(256)), "early-selection"],
       // Decision starts at signing, so only the selection deadline fails.
-      [0, 393, hex(Buffer.concat([u(259), u(259)])), "late-selection"],
-      [0, 409, hex(u(261)), "early-result"],
+      [0, 401, hex(Buffer.concat([u(259), u(259)])), "late-selection"],
+      [0, 417, hex(u(261)), "early-result"],
       [0, 265, hex(u(1048575)), "candidate-limit"],
       [0, 265, hex(u(8388609)), "candidate-limit"],
-      ...[1, 2, 3].map((n) => [0, 401, hex(u(258 + n)), "recovery"]),
+      ...[1, 2, 3].map((n) => [0, 409, hex(u(258 + n)), "recovery"]),
       // Result equals Start. Only the checked addition of the window overflows.
-      [0, 401, hex(Buffer.concat([u(maxTime), u(maxTime)])), "overflow"],
-      [2, 393, hex(u(0)), "length"],
-      [2, 393, hex(u(1048577)), "length"],
-      [2, 449, hex(u(noRevealStart + 1n)), "no-reveal"],
-      [4, 417, "00", "predicate"],
-      [4, 417, "06", "predicate"],
-      [12, 418, "10", "index"],
-      [12, 419, "00", "stage"],
-      [12, 419, "08", "stage"],
+      [0, 409, hex(Buffer.concat([u(maxTime), u(maxTime)])), "overflow"],
+      [2, 401, hex(u(0)), "length"],
+      [2, 401, hex(u(1048577)), "length"],
+      [2, 457, hex(u(noRevealStart + 1n)), "no-reveal"],
+      [4, 425, "00", "predicate"],
+      [4, 425, "06", "predicate"],
+      [12, 426, "10", "index"],
+      [12, 427, "00", "stage"],
+      [12, 427, "08", "stage"],
     ].map(([index, offset, bytes, reason]) => ({
       index,
       offset,
@@ -376,11 +432,11 @@ if (import.meta.main) {
       reason,
     })),
     failures: [
-      ["same", 1631, 0, "R"],
-      ["split", 1631, 1, "R"],
-      ["same", 745, 0, "Q"],
-      ["same", 746, 0, "R"],
-      ["split", 897, 1, "Q"],
+      ["same", 1647, 0, "R"],
+      ["split", 1647, 1, "R"],
+      ["same", 761, 0, "Q"],
+      ["same", 762, 0, "R"],
+      ["split", 913, 1, "Q"],
     ],
   });
 }

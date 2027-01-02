@@ -239,19 +239,23 @@ func TestMaximumEvidenceRecord(t *testing.T) {
 	t.Logf("record=%d segment=%d blobs=%d id=%s penaltyGwei=%d", len(raw), single.EncodedLength, len(blobs), f.replica.head.BlockID, f.replica.native.Custody.PendingPenaltyGwei)
 }
 
-// The SSZ fixed section includes offsets and the decision evidence union.
+// With empty detached lists, count four container offsets, the auction
+// replay prefix with empty evidence, and two signatures with their offsets.
+const (
+	auctionSignatureBytes  = 3309
+	signedAuctionBaseBytes = 16 + 812 + 2*(4+auctionSignatureBytes)
+)
+
 func TestRecordSizeEnvelope(t *testing.T) {
-	const signatureBytes = 3309
-	const base = 16 + 804 + 2*(4+signatureBytes) // Four offsets, unsigned auction and signatures.
 	for _, kind := range []protocol.CommitResult{protocol.Normal, protocol.NoReveal, protocol.InvalidPayload} {
 		for _, round := range []uint64{0, 1} {
 			r := protocol.Record{Header: protocol.ResultHeader{Kind: uint8(kind)}}
-			r.Winner.Signature = make([]byte, signatureBytes)
-			r.Signature = make([]byte, signatureBytes)
+			r.Winner.Signature = make([]byte, auctionSignatureBytes)
+			r.Signature = make([]byte, auctionSignatureBytes)
 			if kind != protocol.NoReveal {
 				r.OriginalInput = make([]byte, protocol.MaxCandidateBytes)
 			}
-			want := base + len(r.OriginalInput)
+			want := signedAuctionBaseBytes + len(r.OriginalInput)
 			r.Decision.DecisionWindowStart = round + 7
 			raw, err := protocol.MarshalSSZ(&r)
 			if err != nil || len(raw) != want || want > protocol.MaxRecordBytes {
@@ -550,14 +554,14 @@ func maximumRecovery(t *testing.T, outcomes ...protocol.CommitResult) {
 			t.Fatal(err)
 		}
 		checkFullAuctionReceipts(t, f, r)
-		// The signed archive adds two list offsets and two bounded signing keys.
-		const witnessBytes = 2*4 + 2*(4+2+4+1952)
-		want := 7438 + protocol.MinCandidateBytes + witnessBytes
+		// Each signing key adds a list offset, algorithm, key offset and public key.
+		const signedWithKeys = signedAuctionBaseBytes + 2*(4+2+4+1952)
+		want := signedWithKeys + protocol.MinCandidateBytes
 		if kind == protocol.Normal {
-			want = 7438 + len(original) + witnessBytes
+			want = signedWithKeys + len(original)
 		}
 		if kind == protocol.NoReveal {
-			want = 7438 + witnessBytes
+			want = signedWithKeys
 		}
 		if len(raw) != want || r.Header.Kind != uint8(kind) || r.Decision.DecisionWindowStart <= r.Selection.RevealDeadline+protocol.NoticeLeadSeconds {
 			t.Fatalf("kind %d: len %d window %d", kind, len(raw), r.Decision.DecisionWindowStart)
@@ -723,7 +727,7 @@ func buildCapacityHistory(t *testing.T, dir string, goal int) {
 		if segment+n > da.MaxSegmentBytes {
 			segment = 0
 		}
-		added := lengthPrefixBytes + 265 + len(inputs.OriginalInput)
+		added := lengthPrefixBytes + 273 + len(inputs.OriginalInput)
 		if segment == 0 {
 			added += 152 + 22
 		}

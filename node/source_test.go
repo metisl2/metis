@@ -233,7 +233,7 @@ func TestFinalizedReplayRetainsSource(t *testing.T) {
 	changed := input
 	edited, _ := changed.Auction()
 	edited.Selection.AuctionID[0] ^= 1
-	body, editErr := edited.Body()
+	body, editErr := edited.Body(changed.DAGasPrice)
 	if editErr != nil {
 		t.Fatal(editErr)
 	}
@@ -480,7 +480,7 @@ func TestSourceInstallRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			crash(t, dbDir, "")
-			metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+			metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "observer", io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -810,7 +810,7 @@ func checkPublicationFees(t *testing.T, n *Node, signer *rolesigner.Signer, pare
 		t.Fatal("UPDATE did not execute the origin-reader transaction")
 	}
 	for _, tx := range block.Transactions() {
-		rc, err := metisrpc.ReadReceipt(n.ExecutionChain(), tx.Hash())
+		rc, err := metisrpc.ReadReceipt(t.Context(), n.ExecutionChain(), tx.Hash())
 		if err != nil || rc == nil || uint64(rc.DAGasPrice) != parentPrice {
 			t.Fatalf("UPDATE receipt used wrong parent Anchor price: %+v %v", rc, err)
 		}

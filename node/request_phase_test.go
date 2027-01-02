@@ -143,7 +143,7 @@ func TestRequestPhaseAtHeight(t *testing.T) {
 	check(client)
 	dir := t.TempDir()
 	copy := installed(t, dir, img)
-	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "full", io.Discard)
+	metrics, err := telemetry.New(t.Context(), telemetry.Config{}, "observer", io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
