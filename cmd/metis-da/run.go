@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -18,29 +19,48 @@ import (
 
 type runConfig struct {
 	Node, Archive, Listen, ProverTokenFile string
-	MaxCollectDuration                     *string
-	TargetBatchBlobs                       *int
-	MinLastBlobFillPercent                 *float64
+	MaxCollectDuration                     json.RawMessage
+	TargetBatchBlobs                       json.RawMessage
+	MinLastBlobFillPercent                 json.RawMessage
 	MinFreeBytes                           uint64
 	MaxPendingBatches                      int
 	Publisher                              struct{ Config, Permission string }
 }
 
+// Only omission selects a default. Decoding directly into a pointer would
+// let an explicit null silently disable the collection deadline.
+func readCollectionSetting[T string | int | float64](name string, raw json.RawMessage, dst *T) error {
+	if raw == nil {
+		return nil
+	}
+	if string(raw) == "null" {
+		return fmt.Errorf("%s cannot be null", name)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
 func (c runConfig) collectionPolicy() (da.CollectionPolicy, error) {
 	var wait time.Duration
 	if c.MaxCollectDuration != nil {
+		var duration string
+		if err := readCollectionSetting("MaxCollectDuration", c.MaxCollectDuration, &duration); err != nil {
+			return da.CollectionPolicy{}, err
+		}
 		var err error
-		wait, err = time.ParseDuration(*c.MaxCollectDuration)
+		wait, err = time.ParseDuration(duration)
 		if err != nil {
 			return da.CollectionPolicy{}, fmt.Errorf("MaxCollectDuration: %w", err)
 		}
 	}
 	blobs, fill := da.DefaultTargetBatchBlobs, da.DefaultMinLastBlobFillPercent
-	if c.TargetBatchBlobs != nil {
-		blobs = *c.TargetBatchBlobs
+	if err := readCollectionSetting("TargetBatchBlobs", c.TargetBatchBlobs, &blobs); err != nil {
+		return da.CollectionPolicy{}, err
 	}
-	if c.MinLastBlobFillPercent != nil {
-		fill = *c.MinLastBlobFillPercent
+	if err := readCollectionSetting("MinLastBlobFillPercent", c.MinLastBlobFillPercent, &fill); err != nil {
+		return da.CollectionPolicy{}, err
 	}
 	return collectionPolicy(wait, c.MaxCollectDuration != nil, blobs, fill)
 }

@@ -76,6 +76,9 @@ func TestInvalidCollectionOptions(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "da.json")
 	for _, tc := range []struct{ config, want string }{
 		{`{"Duration":"1m"}`, `unknown field "Duration"`},
+		{`{"MaxCollectDuration":null}`, "MaxCollectDuration cannot be null"},
+		{`{"TargetBatchBlobs":null}`, "TargetBatchBlobs cannot be null"},
+		{`{"MinLastBlobFillPercent":null}`, "MinLastBlobFillPercent cannot be null"},
 		{`{"MaxCollectDuration":""}`, "MaxCollectDuration"},
 		{`{"MaxCollectDuration":"0s"}`, "MaxCollectDuration"},
 		{`{"MaxCollectDuration":"-1s"}`, "MaxCollectDuration"},
@@ -96,11 +99,15 @@ func TestInvalidCollectionOptions(t *testing.T) {
 		} else {
 			args = append(args, "--datadir", "d", "--through", "1")
 		}
-		check(append(args, "--duration=1m"), "unknown flag")
-		check(append(args, "--max-collect-duration=-1s"), "MaxCollectDuration")
-		check(append(args, "--max-collect-duration=0s"), "MaxCollectDuration")
-		check(append(args, "--target-batch-blobs=257"), "TargetBatchBlobs")
-		check(append(args, "--min-last-blob-fill-percent=100.01"), "MinLastBlobFillPercent")
-		check(append(args, "--min-last-blob-fill-percent=NaN"), "MinLastBlobFillPercent")
+		for _, tc := range []struct{ flag, want string }{
+			{"--duration=1m", "unknown flag"},
+			{"--max-collect-duration=-1s", "MaxCollectDuration"},
+			{"--max-collect-duration=0s", "MaxCollectDuration"},
+			{"--target-batch-blobs=257", "TargetBatchBlobs"},
+			{"--min-last-blob-fill-percent=100.01", "MinLastBlobFillPercent"},
+			{"--min-last-blob-fill-percent=NaN", "MinLastBlobFillPercent"},
+		} {
+			check(append(args, tc.flag), tc.want)
+		}
 	}
 }
