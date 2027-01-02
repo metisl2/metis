@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { emit, keccak, pair, uintLE } from "./reference.mjs";
+import { emit, keccak, pair, replayRecord, uintLE } from "./reference.mjs";
 
 const hash = (byte) => Buffer.alloc(32, byte);
 const container = (fields) => {
@@ -95,8 +95,7 @@ const appended = Buffer.concat([
   hash(0),
   misplaced,
 ]);
-const signed = readFileSync(new URL("../normal.ssz", import.meta.url));
-const replay = signed.subarray(signed.readUInt32LE(), signed.readUInt32LE(4));
+const replay = replayRecord(readFileSync(new URL("../normal.ssz", import.meta.url)));
 const normal = replay.subarray(replay.readUInt32LE(185), replay.readUInt32LE(189));
 const inserted = Buffer.concat([
   normal.subarray(0, 128),

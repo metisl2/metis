@@ -20,6 +20,11 @@ export function emit(value) {
   );
 }
 
+// The first two SSZ offsets in a signed Record delimit its ReplayRecord.
+export function replayRecord(signed) {
+  return signed.subarray(signed.readUInt32LE(0), signed.readUInt32LE(4));
+}
+
 export function uintLE(value, width) {
   const bytes = Buffer.alloc(width);
   if (width >= 8) bytes.writeBigUInt64LE(BigInt(value));

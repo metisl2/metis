@@ -12,7 +12,7 @@ import {
   tree,
   unsignedRows,
 } from "./compact.mjs";
-import { emit, uintLE } from "./reference.mjs";
+import { emit, replayRecord, uintLE } from "./reference.mjs";
 
 const archive = fileURLToPath(new URL("../source-history.tar.gz", import.meta.url));
 const read = (name) => execFileSync("tar", ["-xOzf", archive, name], { maxBuffer: 2 ** 22 });
@@ -62,10 +62,7 @@ const anchors = [
 assert.equal(anchors[0].ssz, leaf.Value);
 assert.equal(anchors[0].root, leaf.ValueRoot);
 assert.deepEqual(anchors[1], anchor(json("1.alternate.history").Evidence));
-const rows = [1, 2, 3, 4, 5].map((height) => {
-  const signed = read(height + ".ssz");
-  return signed.subarray(signed.readUInt32LE(), signed.readUInt32LE(4));
-});
+const rows = [1, 2, 3, 4, 5].map((height) => replayRecord(read(height + ".ssz")));
 const projections = rows.map((r, i) => projectAuction(r, i + 1));
 const records = rows.map((r, i) => {
   const { height, recordHash, block, auth } = projections[i];

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { emit, keccak, pair, uintLE } from "./reference.mjs";
+import { emit, keccak, pair, replayRecord, uintLE } from "./reference.mjs";
 
 const raw = (s) => Buffer.from(s.slice(2), "hex");
 const hex = (b) => "0x" + b.toString("hex");
@@ -344,7 +344,7 @@ if (import.meta.main) {
   const archive = new URL("../consensus-history.tar.gz", import.meta.url);
   const records = [1, 2].map((h) => {
     const r = execFileSync("tar", ["-xOzf", fileURLToPath(archive), `${h}.ssz`]);
-    return r.subarray(16, r.readUInt32LE(4));
+    return replayRecord(r);
   });
   const same = stream([none(records)]);
   const split = stream(records.map((r) => none([r])));
