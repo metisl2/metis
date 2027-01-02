@@ -54,24 +54,26 @@ import (
 )
 
 type requestStep struct {
-	KeyRevealObservation   *keyRevealObservation          `json:",omitempty"`
-	AuthStatementRoots     []common.Hash                  `json:",omitempty"`
-	Interval               *execution.TransactionInterval `json:",omitempty"`
-	RequiredNode           *common.Hash                   `json:",omitempty"`
-	Witness                hexutil.Bytes                  `json:",omitempty"`
-	RetiredResultSignature hexutil.Bytes                  `json:",omitempty"`
-	RetiredBidSignature    hexutil.Bytes                  `json:",omitempty"`
-	FalseNormal            hexutil.Bytes                  `json:",omitempty"`
-	WrongPayoutHeader      hexutil.Bytes                  `json:",omitempty"`
-	CandidateHeader        hexutil.Bytes                  `json:",omitempty"`
-	CandidateRequests      []hexutil.Bytes                `json:",omitzero"`
-	FalseKeyRevealPenalty  hexutil.Bytes                  `json:",omitempty"`
-	WrongKeyRevealFault    hexutil.Bytes                  `json:",omitempty"`
-	Record, Header         hexutil.Bytes
-	Requests               []hexutil.Bytes
-	Withdrawals            types.Withdrawals
-	AccessList             hexutil.Bytes   `json:",omitempty"`
-	Receipts               []hexutil.Bytes `json:",omitempty"`
+	FalseTransactionPenalty hexutil.Bytes                  `json:",omitempty"`
+	UnusedMemberWitness     hexutil.Bytes                  `json:",omitempty"`
+	KeyRevealObservation    *keyRevealObservation          `json:",omitempty"`
+	AuthStatementRoots      []common.Hash                  `json:",omitempty"`
+	Interval                *execution.TransactionInterval `json:",omitempty"`
+	RequiredNode            *common.Hash                   `json:",omitempty"`
+	Witness                 hexutil.Bytes                  `json:",omitempty"`
+	RetiredResultSignature  hexutil.Bytes                  `json:",omitempty"`
+	RetiredBidSignature     hexutil.Bytes                  `json:",omitempty"`
+	FalseNormal             hexutil.Bytes                  `json:",omitempty"`
+	WrongPayoutHeader       hexutil.Bytes                  `json:",omitempty"`
+	CandidateHeader         hexutil.Bytes                  `json:",omitempty"`
+	CandidateRequests       []hexutil.Bytes                `json:",omitzero"`
+	FalseKeyRevealPenalty   hexutil.Bytes                  `json:",omitempty"`
+	WrongKeyRevealFault     hexutil.Bytes                  `json:",omitempty"`
+	Record, Header          hexutil.Bytes
+	Requests                []hexutil.Bytes
+	Withdrawals             types.Withdrawals
+	AccessList              hexutil.Bytes   `json:",omitempty"`
+	Receipts                []hexutil.Bytes `json:",omitempty"`
 }
 type requestHistory struct {
 	publish         func(protocol.PublicAuction)
@@ -130,8 +132,15 @@ func (f *requestHistory) vector() {
 		return
 	}
 	name := f.t.Name() + ".json"
-	if f.t.Name() == "TestMaximumCountPenalty" {
+	if f.t.Name() == "TestMaximumCountPenalty" || f.t.Name() == "TestInvalidTransactionFIFO" {
 		name += ".gz"
+	}
+	f.writeVector(name)
+}
+
+func (f *requestHistory) writeVector(name string) {
+	if f.t.Failed() {
+		return
 	}
 	data, err := json.Marshal(struct {
 		Manifest         *genesis.Manifest `json:",omitempty"`

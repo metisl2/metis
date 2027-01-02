@@ -140,6 +140,23 @@ Rollback required/unselected: stateless; retry within the same parent avoids dup
 
 Independently replay and verify the parent CL/EL, historical rules/roles/sources/prices, original inputs, actual executions and system calls, as well as full fund and source distributions/subsequent roots. A validator cannot substitute a signature with the preimage in absence of it; specific enumeration names are not frozen.
 
+#### Invalid transaction admission
+
+V1 predicate 6 applies only to an attributable Auction candidate in the [predicate order](consensus.md#invalid-payload-predicate-order). Use the historical protocol version, authenticated parent CL and EL roots, execution header, rules, parent DA price and signed winning Bid. Verify the publication plan under the same History rules as NORMAL. A proposed UPDATE cannot set this height's price. Run NORMAL preparation in isolation, including parent eligibility and payments, fork actions, system calls, parent L1Origin projection and pending Treasury credit. Use the same block environment, including Coinbase, base fee, time, gas limit and BLOCKHASH ancestors.
+
+Visit the original transaction byte strings in order. For each transaction the following checks are exhaustive and ordered for the Amsterdam profile. Stop at its first failure. Never decode a later envelope first.
+
+1. Accept an RLP legacy list or type 1, 2 or 4. Any other explicit type, including 0 and 3, is unsupported. Reject malformed or noncanonical encodings, trailing data and out-of-range encoded fields. Enforce uint64 nonce and gas, uint256 signature scalars and typed chain ID. Type 4 also bounds fees and value to uint256 at decode.
+2. Check the chain ID when protected, then recover the sender from the original signing preimage under the historical signer rules. Accept unprotected legacy signatures where allowed. Enforce gas price or fee cap, priority fee and value widths in that order. A 129–256 bit fee is representable. Do not truncate it to a host integer.
+3. Meter DA under §3.7. Require the sender to cover the charge before checking the nonce. Transfer that charge to the Operations Vault in the trial.
+4. Require the exact current sender nonce below `2^64−1`, total gas at most `2^32−1`, and an empty sender code or a valid delegation. Require tip ≤ cap and cap ≥ base fee. Type 4 requires a nonempty authorization list. Apply normal authorization processing, including skipping individual ineffective authorizations. Creation initcode is limited to 131,072 bytes.
+5. Reserve `min(gasLimit, 2^24)` against remaining block execution gas and `gasLimit` against remaining state gas. The post-DA balance must cover `gasLimit × feeCap + value` with exact arithmetic. A product or sum above uint256 cannot be funded. Debit the effective gas purchase under the fork rules. Check intrinsic gas, calldata floor and the execution cap using the historical gas schedule.
+6. Execute an admitted transaction to completion. Carry its effects into the next check, including nonce, balance, code, receipts, actual gas usage and both remaining budgets. REVERT and execution out-of-gas are admissible outcomes. Reaching the end of the list without a fault rules out predicate 6.
+
+Before signing, independently reproduce the same first failure and disciplinary root from the collected joint Witness. Reopen the CL and EL parent, verify the frozen inputs and replay the original envelopes. Include all required reads through the failure, even read-only paths. A missing proof, account opening, code, storage or ancestor, a state read error, a failed system step, cancellation, timeout, local resource exhaustion or an unclassified error leaves the fault unproven. A generic transaction error is insufficient. A stage that fails before a state read needs no proof for that unread value.
+
+Discard all temporary writes, fees, receipts, projections and requests. Apply only [§2.4 discipline](consensus.md) to the original parent. Preserve the execution anchor, Outbox, Published and Applied. Accumulate penalties until the next NORMAL credits Treasury once. The [machine-readable registry](../../../spec/state/execution.json) and [shared cases](../../../spec/testvectors/invalid-transaction.json) define the checked boundaries.
+
 ### 3.7 Independent DA Gas, Prices, and Billing Objects
 
 In V1, an independent DA metric is used for access non-Blob standard transactions, without adding any signature field, transaction type, DA fee cap, or Gas dimension. The coverage includes the additional DA and L1 proof submission/verification costs, as well as necessary common fixed overheads, but does not cover off-chain proving computations.
@@ -160,7 +177,7 @@ Select the DA meter at the execution header timestamp for inclusion, replay, rec
 requiredBalanceWei = standardRequiredBalanceWei(tx) + daFeeWei
 ```
 
-The standard balance eligibility includes the value and the execution resource fees required by historical Fork/transaction types; DA true deduction is recorded in L2OperationsVault, occurring after the access check, before executing user code, and outside the range that can be rolled back by the user. The exact position relative to the standard pre- deduction is frozen by the protocol rules, ensuring both types of fee eligibility are valid. Legal transactions such as RERVERT/OOG still incur DA; illegal/unselected candidates do not submit any deductions. The transaction pool/estimation/execution share the frozen context, and re-verification occurs when the price or version change; standard Receipt codes and GASPRICE remain unchanged.
+The standard balance eligibility includes the value and the execution resource fees required by historical Fork/transaction types; DA true deduction is recorded in L2OperationsVault, occurring after the access check, before executing user code, and outside the range that can be rolled back by the user. The exact position relative to the standard pre- deduction is frozen by the protocol rules, ensuring both types of fee eligibility are valid. Legal transactions such as REVERT/OOG still incur DA; illegal/unselected candidates do not submit any deductions. The transaction pool/estimation/execution share the frozen context, and re-verification occurs when the price or version change; standard Receipt codes and GASPRICE remain unchanged.
 
 ### 3.9 Parent State L1 Cost Pricing, Native Parameters, and L1Anchor Updates
 

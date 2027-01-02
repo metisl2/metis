@@ -71,7 +71,7 @@ func (r *ReplayRecord) revealStatements(payload Hash) ([]KeyRevealAuthStatement,
 		return nil, nil
 	case CommitResult(r.Header.Kind) == Normal && decision.Predicate == 0,
 		CommitResult(r.Header.Kind) == InvalidPayload && decision.Predicate == InvalidTransactionCountPredicate,
-		CommitResult(r.Header.Kind) == InvalidPayload && (decision.Predicate == InvalidExecutionHashPredicate || decision.Predicate == InvalidExecutionBlockSizePredicate || decision.Predicate == InvalidKeyRevealPredicate):
+		CommitResult(r.Header.Kind) == InvalidPayload && (decision.Predicate == InvalidExecutionHashPredicate || decision.Predicate == InvalidExecutionBlockSizePredicate || decision.Predicate == InvalidTransactionPredicate || decision.Predicate == InvalidKeyRevealPredicate):
 	default:
 		return nil, errors.New("result differs from key reveal authentication schema")
 	}

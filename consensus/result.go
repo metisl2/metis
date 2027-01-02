@@ -152,7 +152,11 @@ func (round Round) replayResult(h protocol.ResultHeader, native state.BidState, 
 		effect.block = c
 	case protocol.InvalidPayload:
 		// Only predicates that ran the complete candidate have an opening.
-		effect.opening = c
+		if c != nil && c.Failure != nil {
+			effect.prefix = c
+		} else {
+			effect.opening = c
+		}
 	}
 	head := protocol.Head{H: h.Height, E: e, Time: h.Time, BlockID: common.Hash(id), ConsensusRoot: h.ConsensusRoot, ExecutionHash: h.ExecutionHash, ExecutionRoot: root}
 	return Successor{head, native, effect}, nil
@@ -168,13 +172,16 @@ type Successor struct {
 }
 
 // ExecutionEffect distinguishes an installable NORMAL, an isolated penalty
-// opening, and a result that needed no EL execution.
+// opening, a rejected prefix, and a result that needed no EL execution.
 type ExecutionEffect struct {
-	block, opening *execution.Candidate
+	block, opening, prefix *execution.Candidate
 }
 
 func (e ExecutionEffect) Block() *execution.Candidate   { return e.block }
 func (e ExecutionEffect) Opening() *execution.Candidate { return e.opening }
+
+// Prefix retains only the admission diagnostic and the EL read set.
+func (e ExecutionEffect) Prefix() *execution.Candidate { return e.prefix }
 func (e ExecutionEffect) Executed() *execution.Candidate {
 	if e.block != nil {
 		return e.block
@@ -285,15 +292,7 @@ func (n Round) preExecuteNormal(ctx context.Context, o protocol.BuildContext, bi
 	if err != nil {
 		return nil, err
 	}
-	txs := make(types.Transactions, len(input.Transactions))
-	for i, raw := range input.Transactions {
-		tx := new(types.Transaction)
-		if err := tx.UnmarshalBinary(raw); err != nil {
-			return nil, err
-		}
-		txs[i] = tx
-	}
-	c, executionErr := execution.ExecuteNormal(ctx, n.Chain, parent, n.Candidates, h, txs, frozen)
+	c, executionErr := execution.ExecuteInput(ctx, n.Chain, parent, n.Candidates, h, input.Transactions, frozen)
 	if executionErr != nil {
 		if _, oversized := errors.AsType[*execution.BlockSizeError](executionErr); !oversized || c == nil {
 			return nil, executionErr

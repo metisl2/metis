@@ -338,6 +338,10 @@ Codec 1 projects the installed signed record to [compact bytes](design/da-settle
 
 Start with `make contracts-build` and `mkdir -p build`. Generate the reference bytes with `node spec/testvectors/scripts/compact.mjs > build/compact.json`. The generator uses native SSZ offsets, typed tree roots and the signed schedule history. It checks all 15 prefix lengths, 784 and 958 bytes for the two NONE layouts and the three scheduled streams. Check `da/compact.json` before updating `segment/`, `pair/`, `proven-stream.json`, the current and backlog ranges and `scheduled.json`. In `proven-stream.json`, `encodedBytes`, `compactExpandedBytes` and `expandedBytes` are L, Q and R respectively.
 
+#### Invalid transaction fixtures
+
+Regenerate the [independent admission cases](../spec/testvectors/invalid-transaction.json) with `node spec/testvectors/scripts/invalid-transaction.mjs | cmp - spec/testvectors/invalid-transaction.json`. The script signs raw RLP fields so host transaction integer limits cannot determine the expected outcome. For the two creation cases, concatenate the prefix, the specified number of zero bytes and the suffix. Run the [node cases](plans/m2.md#transaction-admission-and-discipline) and [signed and conditional State replay](plans/m5.md#invalid-transaction-replay) to compare first failures and successor roots. Keep the transaction index and reason out of the ReplayRecord.
+
 #### Conditional Anchor fixtures
 
 Run `node spec/testvectors/scripts/anchor.mjs | cmp - spec/testvectors/da/anchor.json`. The generator reads the signed source archive and builds the Anchor SSZ, compact records, all 81 Segment and Batch partitions, and the H101–H106 retries independently. Run `node --test tools/da/manifest.test.mjs` to check the generator and the capacity and maximum-recovery layouts. Each entry keeps the compact length separate from its optional Anchor.

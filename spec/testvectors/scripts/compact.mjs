@@ -421,7 +421,7 @@ if (import.meta.main) {
       [2, 401, hex(u(1048577)), "length"],
       [2, 457, hex(u(noRevealStart + 1n)), "no-reveal"],
       [4, 425, "00", "predicate"],
-      [4, 425, "06", "predicate"],
+      [4, 425, "07", "predicate"],
       [12, 426, "10", "index"],
       [12, 427, "00", "stage"],
       [12, 427, "08", "stage"],

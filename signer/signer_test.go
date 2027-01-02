@@ -616,6 +616,7 @@ func TestDeliveredWitnessBounds(t *testing.T) {
 	}{
 		{"first fault retains prefix", protocol.InvalidKeyRevealPredicate, 2, true},
 		{"more than committed reveals", protocol.InvalidKeyRevealPredicate, 3, false},
+		{"transaction fault cannot truncate", protocol.InvalidTransactionPredicate, 3, false},
 		{"execution fault cannot truncate", protocol.InvalidExecutionHashPredicate, 3, false},
 		{"block size fault cannot truncate", protocol.InvalidExecutionBlockSizePredicate, 3, false},
 	} {

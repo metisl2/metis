@@ -15,15 +15,15 @@ import (
 	"github.com/metisl2/metis/state"
 )
 
-func TestIdentityUpdateLimit(t *testing.T) {
-	t.Parallel()
+func identityPaymentParent(t *testing.T) *requestHistory {
+	t.Helper()
 	image, manifest := auctionGenesis(t, protocol.MaxSequencers)
 	f := newRequestHistory(t, image)
 	f.Manifest = manifest
 	hub := f.n.frozen.Hub
 	// The first group retires after its last payment. The second group
 	// creates nominations. All of their fees are funded from liquid METIS.
-	var exits, principal, bids, nominations [][]byte
+	var exits, principal, bids [][]byte
 	for i := uint64(2); i < 18; i++ {
 		owner := manifest.Sequencers[i].Owner
 		payer := byte(100 + i)
@@ -44,6 +44,14 @@ func TestIdentityUpdateLimit(t *testing.T) {
 	if len(f.replica.native.Registered) != 48 || meta.Head != 16 || meta.Tail != 32 || len(f.steps[3].Withdrawals) != 16 {
 		t.Fatal("final payments absent from parent FIFO", meta)
 	}
+	return f
+}
+
+func TestIdentityUpdateLimit(t *testing.T) {
+	t.Parallel()
+	f := identityPaymentParent(t)
+	manifest, hub := f.Manifest, f.n.frozen.Hub
+	var nominations [][]byte
 	for i := uint64(18); i < 34; i++ {
 		nominations = append(nominations, f.tx(3, manifest.Sequencers[i].Owner, 17_000_000, ""), f.tx(byte(100+i), hub, 0, "nominateOwner", i, manifest.LiquidRecipient))
 	}

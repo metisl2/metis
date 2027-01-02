@@ -6,7 +6,7 @@ use metis_protocol::{
     l1::AnchorValue,
     normal::{
         AuctionProduction, Bid, BuildContext, CandidateBytes, DecisionEvidence, Head, Header,
-        INVALID_CANDIDATE_SSZ, INVALID_EXECUTION_BLOCK_SIZE, INVALID_KEY_REVEAL, INVALID_PAYLOAD,
+        INVALID_CANDIDATE_SSZ, INVALID_KEY_REVEAL, INVALID_PAYLOAD, INVALID_TRANSACTION,
         MAX_CANDIDATE_BYTES, MAX_RECORD_BYTES, MIN_CANDIDATE_BYTES, NO_REVEAL, NORMAL, Production,
         RESULT_PACING_SECONDS, ReconstructedReplay, ReplayInputs, ResultBody, ScheduledOpen,
         Selection, ValidatorProduction,
@@ -106,7 +106,7 @@ pub(super) fn preflight(
                 prefix += BID;
                 let predicate = *bytes.get(prefix).context("missing predicate")?;
                 ensure!(
-                    (INVALID_CANDIDATE_SSZ..=INVALID_EXECUTION_BLOCK_SIZE).contains(&predicate),
+                    (INVALID_CANDIDATE_SSZ..=INVALID_TRANSACTION).contains(&predicate),
                     "invalid predicate"
                 );
                 prefix += 1;

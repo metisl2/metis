@@ -1003,6 +1003,8 @@ Appendix D defines 79 valid acceptance cases in V01–V81, with V14 and V49 rema
 
 ##### V06 | INVALID_PAYLOAD at the selected height
 
+- For [predicate 6](execution.md#invalid-transaction-admission), compare the first failing index and reason in native and State replay from the same public bytes. Cover competing predicates, changed prefix state, valid REVERT and execution OOG, fee widths and both gas budgets. Reject a signed false penalty, incomplete required reads and failures outside transaction admission.
+- Require the full candidate from DA, all KeyReveal obligations, an empty execution opening and no locator. Verify that replay from the original parent preserves both L1 cursors and EL, applies the charges once and settles exactly once on a later NORMAL.
 - Original illegal bytes or sufficiently bounded signature evidence required for registered predicates are objectively proven according to the corresponding category
 - Charge the actual bid from BidBalance and the ceiling of parent ActiveBondGwei × SlashBPS / 10,000 from Bond exactly once. Increase PendingPenalty by their sum and set SlashRestricted.
 - Keep E and the execution state unchanged. Pay no direct credits. Release the pending amount to Treasury before transactions at the next NORMAL.

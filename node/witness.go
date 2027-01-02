@@ -7,7 +7,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
-	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
 
@@ -20,22 +19,6 @@ import (
 	"github.com/metisl2/metis/state"
 	"github.com/metisl2/metis/storage"
 )
-
-func (n *installer) encodeWitness(el *stateless.Witness, next *state.BidState) ([]byte, error) {
-	parent, err := n.native.WitnessParent(next)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := consensus.NativeValues(parent)
-	if err != nil {
-		return nil, err
-	}
-	proof, err := parent.SnapshotProof(next)
-	if err != nil {
-		return nil, err
-	}
-	return rlp.EncodeToBytes(&consensus.Witness{Parent: n.head, NativeValues: rows, Proof: proof, EL: el})
-}
 
 // VerifyWitness replays a signed record from the caller's trusted common head,
 // the approved Genesis, separately authenticated source, exported native values and EL read set.

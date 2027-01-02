@@ -111,7 +111,7 @@ The verifier checks ResultHeader against the ResultBody SSZ root, binds the prod
 |---|---|---|
 | NORMAL | Committed candidate input, Transaction Order and Original Text, and committed KeyReveal entries where present | Separate Coinbase or PREVRANDAO inputs, substituted quotes or Plan, fictional transactions |
 | NO_REVEAL | Open and Selection preimages, signed DecisionWindowStart and result time, empty OriginalInput, and historical jail parameters | Treating the lack of Witness/IO/shutdown as a penaltyable ruling |
-| INVALID_PAYLOAD | Valid Open/Selection, attributable objective predicate ID, bounded evidence and any required original invalid bytes | Use local exception or unauthenticated limit exceeded to claim illegality |
+| INVALID_PAYLOAD | Valid Open/Selection, attributable objective predicate ID, bounded evidence and the complete original candidate bytes | Use local exception or unauthenticated limit exceeded to claim illegality |
 
 The complete Bridge MPT/IMT calldata in a regular transaction is part of the transaction signing and cannot be replaced by historical references or free of DA fees. Receipts, Withdrawals, executionRequests, system results, real state differences, and state Witnesses can be reconstructed from the real parent state and deterministic inputs without requiring repeated publication. The distinction between auxiliary external authentication materials and deterministic Replay inputs is as follows: L1Anchor and actual specification inputs are fixed; the external History Witness for the same historical fact can be replaced, without entering consensus signing or mandatory DA Record. The real finalized source still needs to be verified before signing by the production node, see §10.
 
@@ -125,6 +125,8 @@ The SSZ offset, length, union, integers, types, commitments, object identity, an
 Reconstruct the ordered AuthStatements from the canonical inputs and historical parent. Each statement binds the network, height, parent block and root, attempt, purpose, entity, KeyID, object identity and signing digest. Each auction height starts with Bid and Result. Validator production starts with Result alone. Up to sixteen KeyReveal PoPs follow in Candidate order, for at most eighteen statements.
 
 For a key installation, the canonical record preserves the entire winning candidate. Its ordered KeyReveal list has exactly the same SSZ representation in consensus and DA. Use the ordered 74-byte KeyReveal commitments directly as the fixed-element SSZ list for EIP-7685 family `0x72` and check the resulting execution header. The public keys and PoPs are detached witnesses. The winning Bid and Result signatures also belong to the off-chain proof witness. [Wire specification](../../../spec/state/key-reveal.json)
+
+For predicate 6 publish the entire candidate, including transactions after the rejected one. Carry only the predicate byte in the decision. Every KeyReveal has its normal authentication obligation. Derive the fault by replay from the authenticated parent. The sender, index, reason, partial execution output and trial state are absent from the wire format.
 
 For an invalid KeyReveal ruling, retain the complete candidate bytes bound by the winning Bid. Replay uses the authenticated parent openings for the inspected request statuses and immutable pending requests to derive the fault. The signed Result commits to the selection and the ruling. The replayed predicate establishes whether the ruling warrants a slash. [Invalid KeyReveal evidence](proof.md#83-invaliditypredicate-registry)
 
@@ -157,7 +159,7 @@ Reject any other whole-byte tag. Let `f` be the prefix size, `c = f + len(tail)`
 | --- | ---: | ---: | ---: | ---: |
 | 01 | 425 | 273 | 241 | 812 |
 | 02 | 465 | 313 | 281 | 812 |
-| 03, predicate 1, 2, 4 or 5 | 426 | 274 | 242 | 812 |
+| 03, predicate 1, 2, 4, 5 or 6 | 426 | 274 | 242 | 812 |
 | 03, predicate 3 | 428 | 276 | 244 | 814 |
 | 05 | 353 | 201 | 169 | 530 |
 

@@ -103,6 +103,7 @@ func MeterDA(tx *types.Transaction, envelopeUnits uint32) (uint64, error) {
 
 // NormalContext carries the parent-derived inputs for one NORMAL candidate.
 type NormalContext struct {
+	encodedTransactions [][]byte
 	Release
 	// A nil price denotes validator production. Auction prices are
 	// either committed or computed once from this candidate's receipts.
@@ -123,6 +124,8 @@ type NormalContext struct {
 }
 
 type Candidate struct {
+	// Failure is set only on a rejected prefix, together with its Witness.
+	Failure                *TransactionError
 	daEnvelopeUnits        uint32
 	Rewards                native.Rewards
 	KeyRevealTipsWei       big.Int
@@ -180,6 +183,13 @@ func (s CandidateSource) open(ctx context.Context, root common.Hash) (*state.Sta
 	return db, err
 }
 
+// ExecuteInput decodes each transaction only after its entire prefix has run.
+// Only failures accompanied by a completed read set can establish a fault.
+func ExecuteInput(ctx context.Context, chain core.ChainContext, parent *types.Header, source CandidateSource, header *types.Header, raw [][]byte, frozen NormalContext) (*Candidate, error) {
+	frozen.encodedTransactions = raw
+	return ExecuteNormal(ctx, chain, parent, source, header, make(types.Transactions, len(raw)), frozen)
+}
+
 // ExecuteNormal executes the EL side of a NORMAL candidate and its ordered system operations.
 func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.Header, source CandidateSource, header *types.Header, txs types.Transactions, frozen NormalContext) (result *Candidate, err error) {
 	if header.ParentHash != parent.Hash() {
@@ -193,7 +203,7 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 	// geth records failed state reads and can return an empty value to the EVM.
 	// Preserve the read error even if that value caused an earlier semantic failure.
 	defer func() {
-		if readErr := db.Error(); readErr != nil {
+		if readErr := errors.Join(db.Error(), ctx.Err()); readErr != nil {
 			result, err = nil, readErr
 		}
 	}()
@@ -208,29 +218,31 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 		db.StartPrefetcher("metis-candidate", witness)
 		defer db.StopPrefetcher()
 	}
-	blockContext := core.NewEVMBlockContext(h, chain, &h.Coinbase)
-	missingBlockHash := trackMissingBlockHash(&blockContext, frozen.ExecutionGenesis)
-	var missingAncestor bool
-	if witness == nil {
-		trackWitnessAncestors(&blockContext, chain, &missingAncestor)
-	}
-	evm := vm.NewEVM(blockContext, db, chain.Config(), vm.Config{})
+	evm, checkAncestors := candidateEVM(chain, h, db, frozen.ExecutionGenesis, witness == nil)
 	defer evm.Release()
 	candidate, err := BeginNormal(ctx, chain, parent, h, db, evm, frozen)
 	if err != nil {
 		return nil, err
 	}
-	withdrawals, expectedDelta, err := candidate.executeBlockBody(evm, txs, frozen)
+	withdrawals, expectedDelta, failure, err := candidate.executeBlockBody(evm, txs, frozen)
 	if err != nil {
 		return nil, err
 	}
-	if missingAncestor || missingBlockHash() != nil {
-		return nil, errors.New("missing BLOCKHASH ancestor in execution witness")
+	if failure != nil && witness != nil {
+		// AssembleBlock normally collects even read-only paths here.
+		// Keep only the proof, never this intermediate state or root.
+		db.IntermediateRoot(evm.GetRules())
+	}
+	if err := checkAncestors(); err != nil {
+		return nil, err
 	}
 	if witness != nil {
 		if err := headers.finish(witness); err != nil {
 			return nil, err
 		}
+	}
+	if failure != nil {
+		return nil, &AdmissionFailure{TransactionError: failure, Witness: witness}
 	}
 	requestHash := types.CalcRequestsHash(candidate.ExecutionRequests)
 	h.RequestsHash = &requestHash
@@ -249,6 +261,21 @@ func ExecuteNormal(ctx context.Context, chain core.ChainContext, parent *types.H
 	return candidate, nil
 }
 
+func candidateEVM(chain core.ChainContext, h *types.Header, db *state.StateDB, genesis uint64, stateless bool) (*vm.EVM, func() error) {
+	block := core.NewEVMBlockContext(h, chain, &h.Coinbase)
+	missingHash := trackMissingBlockHash(&block, genesis)
+	var missingAncestor bool
+	if stateless {
+		trackWitnessAncestors(&block, chain, &missingAncestor)
+	}
+	return vm.NewEVM(block, db, chain.Config(), vm.Config{}), func() error {
+		if missingAncestor || missingHash() != nil {
+			return errors.New("missing BLOCKHASH ancestor in execution witness")
+		}
+		return nil
+	}
+}
+
 // Geth can return an ancestor hash from its child header. Stateless replay
 // also requires the queried header itself to appear in the witness.
 func trackWitnessAncestors(block *vm.BlockContext, chain core.ChainContext, missing *bool) {
@@ -264,20 +291,37 @@ func trackWitnessAncestors(block *vm.BlockContext, chain core.ChainContext, miss
 	}
 }
 
-func (c *Candidate) runTransactions(evm *vm.EVM, txs types.Transactions, frozen NormalContext) (native.BidPayment, error) {
-	if err := c.applyTransactions(evm, txs, frozen.Fees); err != nil {
-		return native.BidPayment{}, err
-	}
+func (c *Candidate) priceBid(txs types.Transactions, frozen NormalContext) (native.BidPayment, error) {
 	if frozen.PriceBid == nil {
 		return native.BidPayment{}, nil
 	}
 	return frozen.PriceBid(txs, c.Receipts)
 }
 
-// executeBlockBody applies the user transactions, withdrawals, and end-of-block system calls in order.
-func (candidate *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions, frozen NormalContext) (types.Withdrawals, *big.Int, error) {
+// Only a direct error from the transaction loop can establish a fault.
+// A failure in bid pricing or EndBlock is never attributable to a transaction.
+func (c *Candidate) executeBlockBody(evm *vm.EVM, txs types.Transactions, frozen NormalContext) (types.Withdrawals, *big.Int, *TransactionError, error) {
+	if err := c.applyTransactions(evm, txs, frozen); err != nil {
+		failure, ok := errors.AsType[*TransactionError](err)
+		if !ok || failure.Reason == "" {
+			return nil, nil, nil, err
+		}
+		if err := c.postState.Error(); err != nil {
+			return nil, nil, nil, err
+		}
+		return nil, nil, failure, nil
+	}
+	withdrawals, delta, err := c.finishBlockBody(evm, txs, frozen)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("finish block: %w", err)
+	}
+	return withdrawals, delta, nil, nil
+}
+
+// finishBlockBody prices the bid, applies withdrawals and runs EndBlock.
+func (candidate *Candidate) finishBlockBody(evm *vm.EVM, txs types.Transactions, frozen NormalContext) (types.Withdrawals, *big.Int, error) {
 	accesses := candidate.Accesses
-	bid, err := candidate.runTransactions(evm, txs, frozen)
+	bid, err := candidate.priceBid(txs, frozen)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -431,11 +475,22 @@ func (candidate *Candidate) checkSupply(parentState *state.StateDB, expected *bi
 	return candidate.postState.Error()
 }
 
-func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transactions, fees Fees) error {
+func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transactions, frozen NormalContext) error {
 	pool := core.NewGasPool(candidate.Header.GasLimit)
 	signer := types.MakeSigner(evm.ChainConfig(), candidate.Header.Number, candidate.Header.Time)
 	for index, tx := range txs {
-		if _, err := candidate.applyTransaction(evm, signer, tx, fees, pool, index); err != nil {
+		if frozen.encodedTransactions != nil {
+			raw := frozen.encodedTransactions[index]
+			if len(raw) != 0 && raw[0] <= 0x7f && raw[0] != types.AccessListTxType && raw[0] != types.DynamicFeeTxType && raw[0] != types.SetCodeTxType {
+				return &TransactionError{index, types.ErrTxTypeNotSupported, "unsupported type"}
+			}
+			tx = new(types.Transaction)
+			if err := tx.UnmarshalBinary(raw); err != nil {
+				return &TransactionError{index, err, "transaction encoding"}
+			}
+			txs[index] = tx
+		}
+		if _, err := candidate.applyTransaction(evm, signer, tx, frozen.Fees, pool, index); err != nil {
 			return err
 		}
 	}
@@ -446,25 +501,31 @@ func (candidate *Candidate) applyTransactions(evm *vm.EVM, txs types.Transaction
 
 func (candidate *Candidate) applyTransaction(evm *vm.EVM, signer types.Signer, tx *types.Transaction, fees Fees, pool *core.GasPool, index int) (*tracing.TxGasUsage, error) {
 	db, h := candidate.postState, candidate.Header
+	if tx.Type() == types.BlobTxType {
+		return nil, &TransactionError{index, types.ErrTxTypeNotSupported, "unsupported type"}
+	}
 	msg, err := core.TransactionToMessage(tx, signer, h.BaseFee)
 	if err != nil {
-		return nil, &TransactionError{index, err}
+		return nil, &TransactionError{index, err, messageFault(tx, signer, err)}
 	}
 	units, err := MeterDA(tx, candidate.daEnvelopeUnits)
 	if err != nil {
-		return nil, &TransactionError{index, err}
+		return nil, &TransactionError{index, err, ""}
 	}
 	charge, overflow := new(uint256.Int).MulOverflow(uint256.NewInt(units), fees.Price)
 	accessIndex := uint32(index + 1) // #nosec G115 -- block transaction count is bounded by the gas limit.
 	db.SetTxContext(tx.Hash(), index, accessIndex)
-	if overflow || db.GetBalance(msg.From).Lt(charge) {
-		return nil, &TransactionError{index, errors.New("insufficient DA balance")}
+	if overflow {
+		return nil, errors.New("DA charge exceeds uint256")
+	}
+	if db.GetBalance(msg.From).Lt(charge) {
+		return nil, &TransactionError{index, errors.New("insufficient DA balance"), "DA balance"}
 	}
 	db.SubBalance(msg.From, charge, tracing.BalanceChangeTransfer)
 	db.AddBalance(fees.OperationsVault, charge, tracing.BalanceChangeTransfer)
 	result, err := core.ApplyMessage(evm, msg, pool)
 	if err != nil {
-		return nil, &TransactionError{index, err}
+		return nil, &TransactionError{index, err, admissionReason(err)}
 	}
 	base := new(big.Int).Mul(new(big.Int).SetUint64(result.UsedGas), h.BaseFee)
 	db.AddBalance(fees.Treasury, uint256.MustFromBig(base), tracing.BalanceIncreaseRewardTransactionFee)
@@ -553,6 +614,8 @@ func beforeOrigin(ctx context.Context, chain core.ChainContext, parent, h *types
 type TransactionError struct {
 	Index int
 	Err   error
+	// Reason is local to this implementation. Empty means unclassified.
+	Reason string
 }
 
 func (e *TransactionError) Error() string { return fmt.Sprintf("tx %d: %v", e.Index, e.Err) }

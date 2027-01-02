@@ -47,7 +47,10 @@ func QueueTransition(ctx context.Context, chain core.ChainContext, db *state.Sta
 	if err != nil {
 		return nil, err
 	}
-	bid, err := c.runTransactions(evm, txs, frozen)
+	if err := c.applyTransactions(evm, txs, frozen); err != nil {
+		return nil, err
+	}
+	bid, err := c.priceBid(txs, frozen)
 	if err != nil {
 		return nil, err
 	}

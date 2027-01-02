@@ -781,10 +781,12 @@ func (n *installer) archiveTransition(next transition, plan common.Hash, replay 
 	var elWitness *stateless.Witness
 	if c := next.effect.Executed(); c != nil {
 		elWitness = c.Witness
+	} else if prefix := next.effect.Prefix(); prefix != nil {
+		elWitness = prefix.Witness
 	} else {
 		elWitness = &stateless.Witness{Headers: []*types.Header{n.CurrentHeader()}}
 	}
-	witness, err := n.encodeWitness(elWitness, &next.native)
+	witness, err := n.round().EncodeWitness(elWitness, &next.native)
 	if err != nil {
 		return err
 	}
