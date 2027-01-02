@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -159,6 +161,9 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 				if err != nil || len(got) != heights || got[heights-1].Header.Height != uint64(heights) {
 					t.Fatalf("exact expanded budget: %v", err)
 				}
+				if heights == 16 && anchor == nil {
+					checkExpandedLimit(t, wires)
+				}
 			} else if got != nil || err == nil || err.Error() != "batch expanded byte budget exceeded" {
 				t.Fatalf("one byte over expanded budget returned %d records: %v", len(got), err)
 			} else {
@@ -182,17 +187,10 @@ func TestProvenReplayExpandedBudget(t *testing.T) {
 	}
 }
 
-// The first Record that exceeds the expanded budget must start the next Batch.
-func checkOverflowSplit(t *testing.T, records [][]byte, anchor []byte) {
+// Bind the codec-only payloads to a real opening and signer key preimages
+// before exercising the durable Prepared handoff.
+func bindExpandedRecords(t *testing.T, records [][]byte, anchor []byte) (protocol.Head, CollectionPolicy) {
 	t.Helper()
-	a, err := OpenArchive(t.TempDir(), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = a.Close() }()
-	load := func(_ context.Context, h uint64) ([]byte, error) { return records[h-1], nil }
-	// Bind the codec-only payloads to a real opening and signer key
-	// preimages before exercising the durable Prepared handoff.
 	signed, err := os.ReadFile("../spec/testvectors/normal.ssz")
 	if err != nil {
 		t.Fatal(err)
@@ -228,16 +226,127 @@ func checkOverflowSplit(t *testing.T, records [][]byte, anchor []byte) {
 			t.Fatal(err)
 		}
 	}
-	policy := CollectionPolicy{Through: 16, MaxWait: time.Minute, Compress: true,
+	return parent, CollectionPolicy{Through: math.MaxUint64, Compress: true,
 		Opening: func(context.Context, protocol.Head) (genesis.PublishedOpening, error) { return opening, nil },
 		Anchor:  func(context.Context, uint64, common.Hash) ([]byte, error) { return anchor, nil },
 	}
+}
+
+func emptyValidatorSuccessor(t *testing.T, last *protocol.Record, id common.Hash) ([]byte, common.Hash) {
+	t.Helper()
+	c := last.BuildContext()
+	c.Parent = protocol.Head{H: last.Header.Height, Time: last.Header.Time, BlockID: id, ConsensusRoot: last.Header.ConsensusRoot}
+	c.Height, c.OpenTime, c.ExecutionTime = c.Parent.H+1, c.Parent.Time+1, c.Parent.Time+1
+	header := protocol.ResultHeader{Height: c.Height, ParentID: id, Kind: uint8(protocol.Normal), Time: c.ExecutionTime, ExecutionTime: c.ExecutionTime}
+	input, err := protocol.MarshalSSZ(&protocol.CandidateInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, auth, err := protocol.ReconstructReplay(header, protocol.ValidatorBuild{Context: c}.Body(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := r.WithWitnesses(last.RawSignatures()[1:], last.SignerKeys[1:], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := protocol.MarshalSSZ(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire, auth.BlockID()
+}
+
+func checkExpandedLimit(t *testing.T, records [][]byte) {
+	t.Helper()
+	parent, policy := bindExpandedRecords(t, records, nil)
+	// V1 Validator NORMAL with no transactions or reveals uses a 522-byte
+	// SSZ prefix, two four-byte list offsets and a four-byte Record extent.
+	for _, tc := range []struct {
+		name    string
+		spare   int
+		wantEnd uint64
+		restart bool
+	}{
+		{"full", 0, 16, false},
+		{"one byte short", 533, 16, false},
+		{"one more Validator", 534, 17, false},
+		{"restart at limit", 0, 16, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			last, err := protocol.DecodeRecord(records[15])
+			if err != nil {
+				t.Fatal(err)
+			}
+			last.OriginalInput = last.OriginalInput[:len(last.OriginalInput)-tc.spare]
+			last.Winner.Descriptor = protocol.DescribeObject(protocol.CandidateObject, protocol.NativeSSZ, last.OriginalInput)
+			end := testda.RecommitRecord(t, last)
+			wires := slices.Clone(records)
+			wires[15], err = protocol.MarshalSSZ(last)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantEnd == 17 {
+				wire, id := emptyValidatorSuccessor(t, last, end)
+				wires, end = append(wires, wire), id
+			}
+			dir := t.TempDir()
+			a, err := OpenArchive(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			load := func(_ context.Context, h uint64) ([]byte, error) {
+				if h > tc.wantEnd {
+					t.Fatalf("requested H%d with no room for another Record", h)
+				}
+				return wires[h-1], nil
+			}
+			if tc.restart {
+				// Interrupt after the H16 write, before starting the freeze.
+				stop := errors.New("interrupted H16 sync")
+				a.db = failPreparedSync{a.db, recordKey(16), stop}
+				_, err = a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, load)
+				if !errors.Is(err, stop) {
+					t.Fatal("expected interruption at H16", err)
+				}
+				if err := a.Close(); err != nil {
+					t.Fatal(err)
+				}
+				a, err = OpenArchive(dir, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				load = func(_ context.Context, h uint64) ([]byte, error) {
+					t.Fatalf("recovery requested H%d from the source", h)
+					return nil, nil
+				}
+			}
+			defer func() { _ = a.Close() }()
+			p, err := a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, load)
+			if err != nil || p.Manifest.StartHeight != 1 || p.Manifest.EndHeight != tc.wantEnd || p.Manifest.LastBlockID != end || len(p.BlobVersionedHashes) != 1 {
+				t.Fatalf("unexpected Prepared prefix H%d–H%d: %v", p.Manifest.StartHeight, p.Manifest.EndHeight, err)
+			}
+		})
+	}
+}
+
+// The first Record that exceeds the expanded budget must start the next Batch.
+func checkOverflowSplit(t *testing.T, records [][]byte, anchor []byte) {
+	t.Helper()
+	parent, policy := bindExpandedRecords(t, records, anchor)
+	policy.Through, policy.MaxWait = 16, time.Minute
+	a, err := OpenArchive(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.Close() }()
+	load := func(_ context.Context, h uint64) ([]byte, error) { return records[h-1], nil }
 	for _, span := range [][2]uint64{{1, 15}, {16, 16}} {
 		p, err := a.Collect(t.Context(), parent, SettlementTarget{}, v1Schedule, policy, load)
 		if err != nil || p.Manifest.StartHeight != span[0] || p.Manifest.EndHeight != span[1] || p.Manifest.ParentBlockID != parent.BlockID {
 			t.Fatalf("expected H%d–H%d, got H%d–H%d: %v", span[0], span[1], p.Manifest.StartHeight, p.Manifest.EndHeight, err)
 		}
-		parent = protocol.Head{H: span[1], Time: span[1] * 3, BlockID: p.Manifest.LastBlockID, ConsensusRoot: root}
+		parent = protocol.Head{H: span[1], Time: span[1] * 3, BlockID: p.Manifest.LastBlockID, ConsensusRoot: parent.ConsensusRoot}
 	}
 }
 

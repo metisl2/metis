@@ -22,7 +22,8 @@ const (
 	DefaultMinLastBlobFillPercent = 87.5
 )
 
-// BatchTarget is a local packing preference. The zero value uses the defaults.
+// BatchTarget is a local packing preference. The zero value preserves the
+// original packing of archives that store only the compression byte.
 // Keep the byte threshold integral for estimation, exact cuts and repair.
 type BatchTarget struct {
 	Blobs            int
@@ -36,9 +37,13 @@ func NewBatchTarget(blobs int, minLastBlobFillPercent float64) (BatchTarget, err
 	if math.IsNaN(minLastBlobFillPercent) || minLastBlobFillPercent < 0 || minLastBlobFillPercent > 100 {
 		return BatchTarget{}, errors.New("MinLastBlobFillPercent must be between 0 and 100")
 	}
+	return targetForFill(blobs, minLastBlobFillPercent), nil
+}
+
+func targetForFill(blobs int, percent float64) BatchTarget {
 	// Even a zero fill requirement must occupy the requested Blob.
-	minBytes := max(1, int(math.Ceil(BlobCapacity*minLastBlobFillPercent/100)))
-	return BatchTarget{Blobs: blobs, MinLastBlobBytes: minBytes}, nil
+	minBytes := max(1, int(math.Ceil(BlobCapacity*percent/100)))
+	return BatchTarget{Blobs: blobs, MinLastBlobBytes: minBytes}
 }
 
 func (t BatchTarget) valid() bool {
@@ -48,7 +53,8 @@ func (t BatchTarget) valid() bool {
 
 func (t BatchTarget) effective() BatchTarget {
 	if t == (BatchTarget{}) {
-		return BatchTarget{DefaultTargetBatchBlobs, BlobCapacity * DefaultMinLastBlobFillPercent / 100}
+		// Changing the CLI defaults must never change repair of a frozen Batch.
+		return targetForFill(6, 87.5)
 	}
 	return t
 }
@@ -513,8 +519,12 @@ func (b *batchStream) acceptsVersion(c protocol.BuildContext, schedule protocol.
 	return true, nil
 }
 
-func (b *batchStream) reserveSegment(reserved, size int, recorded bool) (bool, error) {
-	if reserved+b.total+size > MaxBatchBytes {
+func (b *batchStream) remainingExpandedBytes() int {
+	return MaxBatchBytes - emptyCarrierOverhead - b.keyBytes - b.total
+}
+
+func (b *batchStream) reserveSegment(size, addedKeyBytes int, recorded bool) (bool, error) {
+	if size+addedKeyBytes > b.remainingExpandedBytes() {
 		return false, nil
 	}
 	if b.segment.count > 0 && b.segmentExpanded+size > MaxSegmentBytes {
@@ -572,8 +582,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	if err != nil {
 		return nil, err
 	}
-	reserved := emptyCarrierOverhead + b.keyBytes + sizeDelta
-	if ok, err := b.reserveSegment(reserved, size, recorded); err != nil || !ok {
+	if ok, err := b.reserveSegment(size, sizeDelta, recorded); err != nil || !ok {
 		return nil, err
 	}
 	previous := b.previous.kind
@@ -582,6 +591,7 @@ func (b *batchStream) admit(h uint64, raw []byte, schedule protocol.Schedule, re
 	}
 	compact := appendCompact(make([]byte, 0, size), &inputs, previous)
 	q := b.segment.raw.Len() + segmentRecordExtentBytes + len(compact) + anchorBytes
+	reserved := emptyCarrierOverhead + b.keyBytes + sizeDelta
 	if q > MaxSegmentBytes || reserved+len(b.stream)+segmentHeaderSize+q > MaxBatchBytes {
 		return nil, errors.New("compact NONE reservation exceeds capacity")
 	}
@@ -715,7 +725,9 @@ func (batch *batchStream) collect(ctx context.Context, a *Archive, active *colle
 		}
 		// A different segment layout on restart can hit the soft target
 		// earlier. Always include the complete durable prefix before freezing.
-		if h >= active.End && (full || h >= policy.Through) {
+		// Once even the smallest entry cannot fit, never wait for a
+		// successor just to reject it, including after a restart.
+		if h >= active.End && (full || h >= policy.Through || batch.remainingExpandedBytes() < minExpandedEntryBytes) {
 			break
 		}
 	}

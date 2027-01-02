@@ -15,6 +15,17 @@ import (
 const segmentHeaderSize = 22
 const singleRecordPrefix = segmentHeaderSize + segmentRecordExtentBytes
 
+// A Validator NORMAL needs a canonical CandidateInput even with empty lists.
+// NO_REVEAL needs no candidate but carries the larger auction prefix. Both
+// can inherit Published without adding an Anchor or a dictionary entry.
+var minExpandedEntryBytes = func() int {
+	size, err := protocol.SizeSSZ(&protocol.CandidateInput{})
+	if err != nil {
+		panic(err)
+	}
+	return segmentRecordExtentBytes + min(validatorOffset+size, auctionOffset)
+}()
+
 // ReplayEntry keeps the UPDATE preimage outside the canonical SSZ record.
 // INHERIT entries have no Anchor bytes.
 type ReplayEntry struct {
