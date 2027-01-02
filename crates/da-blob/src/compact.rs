@@ -454,7 +454,7 @@ mod tests {
                     Some(1) => 32,
                     _ => 0,
                 };
-                let mut record = vec![0u8; context + 121 + 112];
+                let mut record = vec![0u8; context + 129 + 112];
                 record[0] = step.kind;
                 record[context + 49..context + 81].copy_from_slice(&anchors[step.plan].root.0);
                 record[context + 81..context + 89].copy_from_slice(&(1u64 << 20).to_le_bytes());

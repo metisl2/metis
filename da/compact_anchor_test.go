@@ -295,7 +295,7 @@ func TestCompactAnchorCarriers(t *testing.T) {
 	read := func(root common.Hash) ([]byte, error) { requested = append(requested, root); return v.anchor(root) }
 	direct, blobs, err := BuildBatch(v.wire, v1Schedule, genesisPublished, read)
 	a, b := v.Anchors[1].Root, v.Anchors[2].Root
-	if err != nil || !slices.Equal(requested, []common.Hash{a, b, b, b}) || direct.EncodedLength != 1989183 || len(blobs) != 16 {
+	if err != nil || !slices.Equal(requested, []common.Hash{a, b, b, b}) || direct.EncodedLength != 1_989_223 || len(blobs) != 16 {
 		t.Fatal(direct, len(blobs), requested, err)
 	}
 	rows, keys, err := RecoverBatchWithKeys(direct, blobs, nil, v1Schedule, genesisPublished)
@@ -325,7 +325,7 @@ func TestCompactAnchorCarriers(t *testing.T) {
 			}
 		}
 		m, err := batch.finish(parent, 5)
-		if err != nil || batch.total+8 != 1990966 || !slices.Equal(requested, []common.Hash{a, b, b, b}) || m.CheckReplayCommitments(direct) != nil {
+		if err != nil || batch.total+8 != 1_991_006 || !slices.Equal(requested, []common.Hash{a, b, b, b}) || m.CheckReplayCommitments(direct) != nil {
 			t.Fatal(batch.total, requested, m, err)
 		}
 		repacked, content, hashes, err := packManifest(m, batch.stream, batch.keys)
