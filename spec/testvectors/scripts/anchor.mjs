@@ -3,29 +3,23 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { compact, none, stream, unsignedRows } from "./compact.mjs";
-import { emit, keccak, pair, uintLE } from "./reference.mjs";
+import {
+  commitments,
+  compact,
+  none,
+  projectAuction,
+  stream,
+  tree,
+  unsignedRows,
+} from "./compact.mjs";
+import { emit, uintLE } from "./reference.mjs";
 
 const archive = fileURLToPath(new URL("../source-history.tar.gz", import.meta.url));
 const read = (name) => execFileSync("tar", ["-xOzf", archive, name], { maxBuffer: 2 ** 22 });
 const json = (name) => JSON.parse(read(name + ".json"));
 const hex = (b) => "0x" + b.toString("hex");
 const bytes = (h) => Buffer.from(h.slice(2), "hex");
-const hash = (...fields) => Buffer.from(keccak(Buffer.concat(fields)), "hex");
-const domain = (label) => hash(Buffer.from(label));
-const object = (label) => Buffer.from(label.padEnd(32, "\0"));
 const u = (n) => uintLE(n, 8);
-const be = (n, width) => uintLE(n, width).reverse();
-function tree(fields) {
-  let row = Array.from({ length: 2 ** Math.ceil(Math.log2(fields.length)) }, (_, i) => {
-    const b = Buffer.alloc(32);
-    fields[i]?.copy(b);
-    return b;
-  });
-  while (row.length !== 1)
-    row = row.filter((_, i) => !(i % 2)).map((x, i) => pair(x, row[2 * i + 1]));
-  return row[0];
-}
 
 const authority = json("authority");
 const leaf = json("genesis_state").find((v) => v.Namespace === 9 && v.Key === "0x");
@@ -72,13 +66,11 @@ const rows = [1, 2, 3, 4, 5].map((height) => {
   const signed = read(height + ".ssz");
   return signed.subarray(signed.readUInt32LE(), signed.readUInt32LE(4));
 });
+const projections = rows.map((r, i) => projectAuction(r, i + 1));
 const records = rows.map((r, i) => {
-  const part = (a, b) => r.subarray(a, b);
-  const fields = (...offsets) => offsets.slice(1).map((end, j) => part(offsets[j], end));
-  const height = i + 1;
-  assert.equal(r.readBigUInt64LE(33), BigInt(height));
+  const { height, recordHash, block, auth } = projections[i];
   assert.equal(r[32], [1, 2, 3, 1, 3][i]);
-  const plan = hex(part(445, 477));
+  const plan = hex(r.subarray(445, 477));
   const parent = anchors[[0, 1, 1, 1, 2][i]].root;
   const published = anchors[[1, 1, 1, 2, 2][i]].root;
   const applied = anchors[[0, 0, 0, 1, 1][i]].root;
@@ -89,50 +81,22 @@ const records = rows.map((r, i) => {
     assert.equal(hex(c.subarray(offset, offset + 32)), plan);
     return hex(c.subarray(0, c.length - tail));
   };
-  const recordHash = hex(hash(domain("METIS_REPLAY_RECORD_V1"), be(height, 8), be(r.length, 4), r));
-  const header = tree(fields(0, 32, 33, 41, 49, 57, 89, 121, 153, 185));
-  const block = hash(header, object("METIS_BLOCK_ID"));
   if (i < 4) assert.deepEqual(block, rows[i + 1].subarray(57, 89));
-  const bid = tree(fields(530, 562, 594, 602, 610, 642, 674));
-  const base = [part(0, 32), u(height), part(57, 89), part(317, 349), part(498, 506)];
-  const auth = [
-    tree([
-      ...base,
-      Buffer.of(2),
-      part(594, 602),
-      part(530, 562),
-      hash(object("METIS_BID_ID"), bid),
-      hash(bid, object("METIS_BID_SIGN")),
-    ]),
-    tree([
-      ...base,
-      Buffer.of(4),
-      u(0),
-      part(193, 225),
-      block,
-      hash(header, object("METIS_BLOCK_SIGN")),
-    ]),
-  ].map(hex);
   return {
     height,
     plan,
     parent,
     published,
     applied,
-    recordHash,
+    recordHash: hex(recordHash),
     block: hex(block),
-    auth,
+    auth: auth.map(hex),
     anchorBytes: plan === parent ? 0 : 252,
     first: prefix(null, 233),
     next: prefix(rows[i - 1], !i ? 233 : rows[i - 1][32] === 1 ? 81 : 49),
   };
 });
 function batch(start, end, cuts) {
-  const r = rows[start - 1];
-  const basis = [be(start, 8), be(end, 8), r.subarray(57, 89)];
-  const network = r.subarray(0, 32);
-  let replay = hash(domain("METIS_REPLAY_INIT_V1"), network, ...basis);
-  let auth = hash(domain("METIS_AUTH_LIST"), network, be(1, 4), ...basis);
   const segments = [],
     frames = [];
   let parts = [],
@@ -146,8 +110,6 @@ function batch(start, end, cuts) {
     parts.push(Buffer.concat([uintLE(c.length, 4), c, input]));
     q += 4 + c.length + input.length;
     expanded += 4 + rows[i].length + input.length;
-    replay = hash(domain("METIS_REPLAY_STEP_V1"), replay, bytes(row.recordHash));
-    auth = hash(auth, be(h, 8), Buffer.of(row.auth.length), ...row.auth.map(bytes));
     if (h === end || cuts[i] !== "0") {
       segments.push({ count: parts.length, q, r: expanded });
       frames.push(Buffer.concat([uintLE(0, 2), uintLE(parts.length, 4), u(q), u(q), ...parts]));
@@ -166,8 +128,7 @@ function batch(start, end, cuts) {
     Q,
     R,
     hash: hex(createHash("sha256").update(encoded).digest()),
-    replayCommitment: hex(replay),
-    authListCommitment: hex(auth),
+    ...commitments(projections.slice(start - 1, end)),
   };
 }
 const layouts = Array.from({ length: 81 }, (_, k) => {

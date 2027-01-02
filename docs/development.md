@@ -493,7 +493,7 @@ Run the driver from this checkout and select one comparison. Record the two revi
 - `historical` reproduces the [original SSZ versus CompactRecord measurements](plans/m5.md#compact-record-measurements). Keep both historical revisions pinned. Their signed ResultBody has a 296-byte fixed section.
 - `working-tree` compares the current tree with the first CompactRecord revision that includes DAGasPrice. Both builds must use the same signed inputs and a 304-byte ResultBody fixed section. Before compiling, the driver compares the signed records each checkout reads from its own consensus and pair archives. If they differ, select a baseline with the same histories as the candidate. The driver uses each checkout’s own Cargo target directory.
 
-The historical candidate predates a rebase. A fresh clone may lack that object. The commands fetch missing commits by full ID from `origin`. If the remote no longer serves a commit, set `codec_remote` to a mirror retaining the original objects. Stop the historical comparison if either revision is unavailable.
+The historical candidate predates a rebase. The working-tree baseline is an intermediate commit. If the series is squashed, retain that commit in a mirror before deleting the branch. A fresh clone may lack either object. The commands fetch missing commits by full ID from `origin`. If the remote no longer serves a commit, set `codec_remote` to a mirror retaining the original objects. Stop the historical comparison if either revision is unavailable.
 
 ```sh
 set -eu

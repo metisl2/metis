@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { emit, keccak, pair, uintLE } from "./reference.mjs";
 
 const hash = (byte) => Buffer.alloc(32, byte);
@@ -81,9 +83,36 @@ const valid = [
   vector(0, 27n, [], true),
 ];
 const [none, fault, validator] = valid.map(({ ssz }) => ssz);
+
+// Keep both misplaced-price encodings at the same lengths as valid bodies.
+// The Validator appends the price after its production. The signed NORMAL
+// inserts it at byte 128 of BuildContext and moves the offset to byte 300.
+const misplaced = uintLE(224, 8);
+const appended = Buffer.concat([
+  Buffer.alloc(292),
+  uintLE(296, 4),
+  Buffer.of(1),
+  hash(0),
+  misplaced,
+]);
+const signed = readFileSync(new URL("../normal.ssz", import.meta.url));
+const replay = signed.subarray(signed.readUInt32LE(), signed.readUInt32LE(4));
+const normal = replay.subarray(replay.readUInt32LE(185), replay.readUInt32LE(189));
+const inserted = Buffer.concat([
+  normal.subarray(0, 128),
+  misplaced,
+  normal.subarray(128, 292),
+  uintLE(304, 4),
+  normal.subarray(304),
+]);
+assert.equal(appended.length, 337);
+assert.equal(inserted.length, 619);
+
 emit({
   valid,
   invalid: {
+    price_after_validator: appended.toString("hex"),
+    price_in_context: inserted.toString("hex"),
     unpriced: none.slice(0, 584) + "28010000" + none.slice(608),
     truncated_price: validator.slice(0, 606),
     truncated: none.slice(0, -2),

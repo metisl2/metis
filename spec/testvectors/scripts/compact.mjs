@@ -17,7 +17,7 @@ function domain(label) {
   d.write(label);
   return d;
 }
-function tree(fields) {
+export function tree(fields) {
   let row = Array.from({ length: 2 ** Math.ceil(Math.log2(fields.length)) }, (_, i) => {
     const chunk = field(0);
     fields[i]?.copy(chunk);
@@ -286,48 +286,56 @@ function frames(plain) {
   };
 }
 
-// The first two signed Auction results have a Bid and a Result each.
-// Neither carries a key reveal. Fold their unsigned bytes and role statements
-// independently of the DA encoder and the framing of the two segments.
-function commitments(records) {
-  const be = (n, width) => uintLE(n, width).reverse();
-  const tag = (name) => hash(Buffer.from(name));
-  const network = records[0].subarray(0, 32);
-  const bounds = [be(1, 8), be(2, 8), records[0].subarray(57, 89)];
-  let auth = hash(tag("METIS_AUTH_LIST"), network, be(1, 4), ...bounds);
-  let replay = hash(tag("METIS_REPLAY_INIT_V1"), network, ...bounds);
-  for (const [i, record] of records.entries()) {
-    const h = be(i + 1, 8);
-    const parts = (...offsets) =>
-      offsets.slice(1).map((end, j) => record.subarray(offsets[j], end));
-    const header = tree(parts(0, 32, 33, 41, 49, 57, 89, 121, 153, 185));
-    const bid = tree(parts(530, 562, 594, 602, 610, 642, 674));
-    const base = [
-      network,
-      u(i + 1),
-      record.subarray(57, 89),
-      record.subarray(317, 349),
-      record.subarray(498, 506),
-    ];
-    const winner = tree([
-      ...base,
-      Buffer.of(2),
-      record.subarray(594, 602),
-      record.subarray(530, 562),
-      hash(domain("METIS_BID_ID"), bid),
-      hash(bid, domain("METIS_BID_SIGN")),
-    ]);
-    const result = tree([
-      ...base,
-      Buffer.of(4),
-      u(0),
-      record.subarray(193, 225),
-      hash(header, domain("METIS_BLOCK_ID")),
-      hash(header, domain("METIS_BLOCK_SIGN")),
-    ]);
-    auth = hash(auth, h, Buffer.of(2), winner, result);
-    const digest = hash(tag("METIS_REPLAY_RECORD_V1"), h, be(record.length, 4), record);
-    replay = hash(tag("METIS_REPLAY_STEP_V1"), replay, digest);
+// These signed Auction fixtures have one winning Bid and one Result per
+// height, without KeyReveal statements. Project their canonical SSZ once,
+// independently of the compact carrier, Anchor preimages and Segment cuts.
+const be = (n, width) => uintLE(n, width).reverse();
+const tagHash = (name) => hash(Buffer.from(name));
+
+export function projectAuction(record, height) {
+  assert.equal(record.readBigUInt64LE(33), BigInt(height));
+  assert.equal(record[497], 0);
+  const part = (a, b) => record.subarray(a, b);
+  const fields = (...offsets) => offsets.slice(1).map((end, j) => part(offsets[j], end));
+  const network = part(0, 32);
+  const parent = part(57, 89);
+  const header = tree(fields(0, 32, 33, 41, 49, 57, 89, 121, 153, 185));
+  const block = hash(header, domain("METIS_BLOCK_ID"));
+  const bid = tree(fields(530, 562, 594, 602, 610, 642, 674));
+  const base = [network, u(height), parent, part(317, 349), part(498, 506)];
+  const winner = tree([
+    ...base,
+    Buffer.of(2),
+    part(594, 602),
+    part(530, 562),
+    hash(domain("METIS_BID_ID"), bid),
+    hash(bid, domain("METIS_BID_SIGN")),
+  ]);
+  const result = tree([
+    ...base,
+    Buffer.of(4),
+    u(0),
+    part(193, 225),
+    block,
+    hash(header, domain("METIS_BLOCK_SIGN")),
+  ]);
+  const recordHash = hash(
+    tagHash("METIS_REPLAY_RECORD_V1"),
+    be(height, 8),
+    be(record.length, 4),
+    record,
+  );
+  return { height, network, parent, recordHash, block, auth: [winner, result] };
+}
+
+export function commitments(records) {
+  const { network, height, parent } = records[0];
+  const bounds = [be(height, 8), be(records.at(-1).height, 8), parent];
+  let auth = hash(tagHash("METIS_AUTH_LIST"), network, be(1, 4), ...bounds);
+  let replay = hash(tagHash("METIS_REPLAY_INIT_V1"), network, ...bounds);
+  for (const row of records) {
+    auth = hash(auth, be(row.height, 8), Buffer.of(row.auth.length), ...row.auth);
+    replay = hash(tagHash("METIS_REPLAY_STEP_V1"), replay, row.recordHash);
   }
   return { replayCommitment: hex(replay), authListCommitment: hex(auth) };
 }
@@ -364,7 +372,7 @@ if (import.meta.main) {
   const noRevealStart = raw(rows[2].first).readBigUInt64LE(449);
   const maxTime = (1n << 64n) - 1n;
   emit({
-    ...commitments(records),
+    ...commitments(records.map((r, i) => projectAuction(r, i + 1))),
     same: hex(same),
     split: hex(split),
     ssz: records.map(hex),
